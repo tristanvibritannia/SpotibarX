@@ -1,5 +1,7 @@
 # SpotibarX
 
+https://github.com/user-attachments/assets/913b5391-024d-459b-8c21-465accf23b07
+
 A small native implementation of a Spotify player within the Windows taskbar, written in Rust (using Win32 and Direct2D APIs), and not relying upon any external browser/Electron components.
 
 **[Download](https://github.com/tristanvibritannia/SpotibarX/releases/latest)** · [Changelog](CHANGELOG.md) · [Report problems](https://github.com/tristanvibritannia/SpotibarX/issues)

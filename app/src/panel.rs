@@ -85,6 +85,7 @@ pub enum Act {
     Own(usize),
     /// Show every song found in the user's own playlists.
     AllOwn,
+    ScanAll,
     /// Open the search: for any song, or in the playlist open for one of its songs.
     Search,
     /// The box the search is typed in.
@@ -195,6 +196,7 @@ impl Act {
             Act::SearchBox => 28,
             Act::ClearSearch => 29,
             Act::AllOwn => 30,
+            Act::ScanAll => 54,
             Act::Shortcuts => 31,
             Act::SpotifySetup => 34,
             Act::ReloadLibrary => 35,
@@ -391,6 +393,7 @@ pub struct Search {
     pub looked: String,
     pub own: Vec<Own>,
     pub all: bool,
+    pub scan_all: bool,
     /// Over an open playlist: the places of its songs that have what is typed.
     pub hits: Vec<usize>,
 }
@@ -920,6 +923,9 @@ impl Ui {
 
     /// Which places of the playlist open are in view.
     pub fn needs_liked_page(&self) -> bool {
+        if self.view==View::Search {
+            return self.scan_requested() && self.tracks.get("liked").is_some_and(|t|t.more && !t.loading);
+        }
         let View::Playlist(i)=self.view else{return false};
         self.playlist(i).is_some_and(|p|p.id=="liked") &&
             self.tracks.get("liked").is_some_and(|t|t.more && !t.loading &&
@@ -981,7 +987,18 @@ impl Ui {
 
     /// The next of those whose songs aren't here yet, unless one is on its way: they are asked for
     /// one at a time.
+    fn large_search(&self) -> bool {
+        self.own_lists().filter(|(_,_,t)|t.is_none_or(|t|t.more)).map(|(_,p,_)|{
+            let size=usize::try_from(p.count).unwrap_or(501);
+            size.clamp(100,501)
+        }).take(6).sum::<usize>()>500
+    }
+    fn scan_requested(&self)->bool {
+        !self.search.asked.is_empty() && self.search.asked==self.search.query() &&
+            (self.search.scan_all || !self.large_search())
+    }
     pub fn next_unread(&self) -> Option<usize> {
+        if !self.scan_requested(){return None}
         if self.own_lists().any(|(_, _, t)| t.is_some_and(|t| t.loading)) {
             return None;
         }
@@ -990,6 +1007,7 @@ impl Ui {
 
     /// What the line over the user's own songs says when it isn't how many there are.
     fn own_note(&self) -> &'static str {
+        if self.large_search() && !self.search.scan_all {return "Search all"}
         let waiting = self.playlists.is_none() || self.own_lists().any(|(_, _, t)| t.is_none_or(|t| t.loading || t.more));
         if waiting && self.status != Status::Failed {
             SEARCHING
@@ -1200,6 +1218,7 @@ impl Ui {
                 let playing = if self.plays_from(pl, tr) { ", playing" } else { "" };
                 (format!("{}{by}, in {}{playing}", tr.name, pl.name), Button, None)
             }
+            Act::ScanAll => (s("Search all playlists"),Button,None),
             Act::AllOwn => (format!("Show all {} in your playlists", thousands(self.search.own.len() as u64)), Button, None),
             Act::AllowLiked => (s(ALLOW), Button, None),
             Act::Back => (s("Back"), Button, None),
@@ -2353,19 +2372,21 @@ impl Ui {
     fn own_line(&mut self, p: &Paint, t: &Theme, y: f32, clip: D2D_RECT_F) {
         Self::group_line(p, t, y, "Your playlists");
         let more = self.search.own.len() > self.search.own_rows();
+        let scan=!self.search.scan_all && self.large_search();
         let word = if more { format!("Show all {}", thousands(self.search.own.len() as u64)) } else { self.own_note().to_string() };
         if word.is_empty() {
             return;
         }
         let w = p.g.measure(&word, Font::MenuSmall, 200.0).0.ceil();
         let r = rect(ROW_END - w - 8.0, y + 3.0, w + 16.0, HEAD_ROW - 6.0);
-        if more {
-            self.wash(p, t, r, Act::AllOwn);
+        let action=if more {Act::AllOwn}else{Act::ScanAll};
+        if more || scan {
+            self.wash(p, t, r, action);
             if r.bottom > clip.top && r.top < clip.bottom {
-                self.add(clip_rect(r, clip), Act::AllOwn);
+                self.add(clip_rect(r, clip), action);
             }
         }
-        let ink = if more && self.hot(Act::AllOwn) { t.text } else { t.muted };
+        let ink = if (more || scan) && self.hot(action) { t.text } else { t.muted };
         p.text(&word, Font::MenuSmall, r, ink, Align::Center, true);
     }
 
@@ -3021,6 +3042,24 @@ pub fn clock(ms: f64) -> String {
 #[cfg(test)]
 mod sleep_tests {
     use super::*;
+    #[test]
+    fn liked_pages_wait_for_demand_and_large_scans_need_consent(){
+        let mut ui=Ui::new(0.5,Flags::default(),false);
+        ui.playlists=Some(vec![Playlist{id:"liked".into(),count:1000,own:true,..Default::default()}]);
+        assert!(ui.large_search());
+        assert!(ui.next_unread().is_none());
+        ui.tracks.insert("liked".into(),Tracks{more:true,readable:true,items:vec![Track::default();50],..Default::default()});
+        ui.list_height=200.0;
+        ui.view=View::Playlist(0);
+        assert!(!ui.needs_liked_page());
+        ui.scroll=46.0*SONG_ROW;
+        assert!(ui.needs_liked_page());
+        ui.tracks.get_mut("liked").unwrap().loading=true;
+        assert!(!ui.needs_liked_page());
+        ui.view=View::Main;
+        assert!(!ui.needs_liked_page());
+    }
+
     #[test]
     fn current_art_upgrades_once_at_double_scale() {
         let mut ui = Ui::new(0.5, Flags::default(), false);

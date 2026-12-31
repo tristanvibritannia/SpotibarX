@@ -885,6 +885,16 @@ fn sync_tick(app: &App) {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn timer_bounds_are_inclusive(){
+    let mut ui=Ui::new(0.6,panel::Flags::default(),false);
+    adjust_minutes(&mut ui,-1000);
+    assert_eq!(ui.minutes,1);
+    adjust_minutes(&mut ui,1000);
+    assert_eq!(ui.minutes,720);
+}
+
 fn adjust_minutes(ui:&mut Ui,delta:i32){
     ui.minutes=(i32::from(ui.minutes)+delta).clamp(1,720) as u16;
 }
@@ -915,8 +925,9 @@ fn sync_song_timer(app:&mut App) {
     let Some(uri)=&app.ui.sleep_track else{return};
     let n=&app.ui.now;
     if !n.active || n.uri!=*uri {
+        let playing=n.active && !n.paused;
         cancel_sleep(app);
-        if n.active && !n.paused && !engine::try_send(r#"{"t":"pause"}"#.into()) {
+        if playing && !engine::try_send(r#"{"t":"pause"}"#.into()) {
             toast(app,"Could not pause at song end.");
         }
         return;
@@ -1270,7 +1281,7 @@ fn end_search(app: &mut App) {
 /// While the search is open, loads the songs of the user's own playlists that aren't here yet, one
 /// playlist at a time, so they can be searched. They stay until SpotibarX closes or the playlist changes.
 fn read_library(app: &mut App) {
-    if app.ui.view != View::Search {
+    if app.ui.view != View::Search || !panel_visible(app) || app.fade_to==0.0 {
         return;
     }
     if let Some(i) = app.ui.next_unread() {
@@ -1338,6 +1349,7 @@ fn search(app: &mut App) {
         s.msg = Some("Couldn’t search. Press Enter to try again.".into());
     }
     s.asked = query;
+    read_library(app);
     app.ui.look();
     if app.ui.status == Status::Failed && !engine::ready() {
         app.ui.forget_pending(); // there is no player page to answer
@@ -2860,8 +2872,7 @@ fn act(app: &mut App, a: Act) {
                 app.ui.main_scroll = app.ui.scroll;
                 app.ui.view = View::Search;
                 // The playlists that didn't load last time are tried again.
-                app.ui.tracks.retain(|_, t| t.msg.is_none());
-                read_library(app);
+                app.ui.tracks.retain(|_, t| t.readable || t.msg.is_none());
             }
             app.ui.scroll_to(0.0);
             app.ui.focus = Some(Act::SearchBox);
@@ -3051,6 +3062,10 @@ fn act(app: &mut App, a: Act) {
                     play_song(app, &pl, o.at);
                 }
             }
+        }
+        Act::ScanAll if app.ui.view==View::Search => {
+            app.ui.search.scan_all=true;
+            read_library(app);
         }
         Act::AllOwn => {
             app.ui.search.all = true;

@@ -115,7 +115,7 @@ impl Picker {
     }
     pub fn more(&mut self){
         let p=&mut self.page;
-        if p.start+5<p.rows.len(){p.start+=5;return}
+        if p.start+5<p.rows.len(){p.start+=5;self.serial=self.serial.wrapping_add(1);return}
         if p.next==0{return}
         let (kind,id,title,next)=(p.kind.clone(),p.id.clone(),p.title.clone(),p.next);
         self.load(&kind,&id,&title,next);

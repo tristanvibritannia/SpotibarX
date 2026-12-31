@@ -298,8 +298,10 @@ test('the playlists are read once, and none while the search is shut', async () 
   await pause(300);
   assert.deepEqual(read(), []);
   await app.press('Search');
-  await until(() => read().length === 3, 'the playlists to be read');
+  await pause(500);
+  assert.deepEqual(read(), [], 'opening an empty search does not fetch playlists');
   await app.type('meadow vu');
+  await until(() => read().length === 3, 'the playlists to be read');
   await app.waitFor('Meadow Vu by Artist 5, in Playlist 5');
   await app.hide();
   await app.press('Search');
@@ -361,10 +363,12 @@ test('a playlist refused for asking too often stops the reading', async () => {
   const app = await start();
   t.fake.fail('GET', '/v1/playlists/pl0000/items', 429, { body: { error: { status: 429, message: 'QUOTA_EXCEEDED' } } });
   await app.press('Search');
+  await app.type('meadow');
   await until(() => read().length === 1, 'the first playlist to be asked for');
   await pause(500);
   await app.press(ID.back);
   await app.press('Search');
+  await app.type('meadow');
   await pause(500);
   assert.deepEqual(read(), ['pl0000'], 'nothing more is asked');
 });

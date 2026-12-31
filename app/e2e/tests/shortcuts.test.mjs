@@ -15,11 +15,12 @@ const stored = n => ALL << 8 | F(n);
 const CLEAR = 410, VK_ALT = 0x12;
 const NONE = 'None', WAITING = 'Press keys';
 /// Each shortcut's row (its name, control id, hot key id and registry value), with the key the tests give it.
-const [PLAY, NEXT, PREVIOUS, UP, DOWN] = [
+const [PLAY, NEXT, PREVIOUS, UP, DOWN, BACK10, FORWARD10] = [
   ['Play or pause', 'ShortcutPlay'], ['Next', 'ShortcutNext'], ['Previous', 'ShortcutPrevious'],
   ['Volume up', 'ShortcutVolumeUp'], ['Volume down', 'ShortcutVolumeDown'],
+  ['Back 10 seconds', 'ShortcutBack10'], ['Forward 10 seconds', 'ShortcutForward10'],
 ].map(([name, value], i) => ({ name, value, hotkey: i, id: 400 + i, n: 13 + i }));
-const ROWS = [PLAY, NEXT, PREVIOUS, UP, DOWN];
+const ROWS = [PLAY, NEXT, PREVIOUS, UP, DOWN, BACK10, FORWARD10];
 const SAVED = Object.fromEntries(ROWS.map(r => [r.value, stored(r.n)]));
 
 /// Whether nobody has Ctrl+Alt+Shift+F`n` now, SpotibarX included.

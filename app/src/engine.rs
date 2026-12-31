@@ -173,6 +173,29 @@ fn configure(out:&Out)->bool{
 enum Work { Search, Tracks, AuthorizedAdd, TrackDetails, Recent, Queue }
 impl Work {
     fn limit(self)->usize{if self==Self::Search{2}else{1}}
+
+    fn key(self,m:&Value)->Option<(String,u64)> {
+        match self {
+            Self::Search=>Some((format!("search:{}",text(m,"q").trim().to_lowercase()),900)),
+            Self::TrackDetails=>Some((format!("art:{}",text(m,"uri")),86400)),
+            _=>None,
+        }
+    }
+    fn cached(self,api:&Api,m:&Value,stale:bool)->Option<String>{
+        let (key,ttl)=self.key(m)?;
+        let raw=api.cached_metadata(&key,if stale {604800} else {ttl})?;
+        let v=json::parse(&raw)?;
+        match self {
+            Self::Search=>{
+                let Value::Array(rows)=v.get("items")? else{return None};
+                if rows.len()>10{return None}
+                let items=crate::library_cache::normalized_rows(rows)?;
+                Some(format!(r#"{{"t":"found","n":{},"items":{items}}}"#,num(m,"n")))
+            }
+            Self::TrackDetails if text(&v,"uri")==text(m,"uri") && text(&v,"t")=="trackCover" => Some(raw),
+            _=>None,
+        }
+    }
     fn run(self,api:&mut Api,m:&Value)->Result<String,u32>{
         match self{Self::Queue=>api.queue(m),Self::Recent=>api.recently_played(),Self::Search=>api.search(m),Self::Tracks=>api.tracks(&text(m,"id")),Self::AuthorizedAdd=>api.add(m),Self::TrackDetails=>{
             let uri=text(m,"uri");
@@ -195,13 +218,14 @@ impl Work {
 }
 enum Input { User(String), Done(Work,Value,u64,u64,Result<String,u32>), Stop }
 struct Background{
-    tx:SyncSender<Input>,out:Out,epoch:Arc<std::sync::Mutex<u64>>,active:[usize;6],pending:VecDeque<(Work,Value)>,
+    tx:SyncSender<Input>,out:Out,epoch:Arc<std::sync::Mutex<u64>>,active:[usize;6], searches:Vec<String>,pending:VecDeque<(Work,Value)>,
 }
 impl Background{
-    fn new(tx:SyncSender<Input>,out:Out)->Self{Self{tx,out,epoch:Arc::new(std::sync::Mutex::new(0)),active:[0;6],pending:VecDeque::new()}}
+    fn new(tx:SyncSender<Input>,out:Out)->Self{Self{tx,out,epoch:Arc::new(std::sync::Mutex::new(0)),active:[0;6],searches:Vec::new(),pending:VecDeque::new()}}
     fn reset(&mut self){
         if let Ok(mut n)=self.epoch.lock(){*n=n.wrapping_add(1);}
         self.pending.clear();
+        self.searches.clear();
     }
     fn queue(&mut self,api:&mut Api,kind:Work,m:Value){
         if matches!(kind,Work::Search|Work::TrackDetails|Work::Queue){self.pending.retain(|(k,_)|*k!=kind);}
@@ -210,11 +234,17 @@ impl Background{
         self.pump(api);
     }
     fn pump(&mut self,api:&mut Api){
-        while let Some(i)=self.pending.iter().position(|(k,_)|self.active[*k as usize]<k.limit()){
+        while let Some(i)=self.pending.iter().position(|(k,m)|self.active[*k as usize]<k.limit() &&
+            (*k!=Work::Search || !self.searches.contains(&text(m,"q").trim().to_lowercase()))){
             let Some((kind,m))=self.pending.remove(i) else{break};
+            if let Some(hit)=kind.cached(api,&m,false) {self.out.post(hit);continue}
+            if kind==Work::Tracks {
+                if let Some(hit)=api.fresh_tracks(&text(&m,"id")) {self.out.post(hit);continue}
+            }
             let Some(mut session)=api.request_session() else{self.out.post(kind.response(api,&m,Err(401)));continue};
             let Ok(epoch)=self.epoch.lock().map(|g|*g) else{break};
             let (tx,out,guard)=(self.tx.clone(),self.out.clone(),Arc::clone(&self.epoch));
+            if kind==Work::Search {self.searches.push(text(&m,"q").trim().to_lowercase());}
             self.active[kind as usize]+=1;
             let _=thread::spawn(move||{
                 let generation=session.token_generation();
@@ -231,8 +261,14 @@ impl Background{
     fn done(&mut self,api:&mut Api,kind:Work,m:Value,epoch:u64,generation:u64,result:Result<String,u32>){
         self.active[kind as usize]=self.active[kind as usize].saturating_sub(1);
         if self.epoch.lock().is_ok_and(|g|*g==epoch){
+            if kind==Work::Search {self.searches.retain(|q|*q!=text(&m,"q").trim().to_lowercase());}
             let retry=matches!(result,Err(401));
             let result=if retry{api.retry_rejected(generation,|a|kind.run(a,&m))}else{result};
+            if let (Some((key,_)),Ok(data))=(kind.key(&m),&result){api.save_metadata(&key,data);}
+            let result=match result {
+                Err(e @ (0|429|500..=599)) => kind.cached(api,&m,true).ok_or(e),
+                other=>other,
+            };
             if kind==Work::AuthorizedAdd && result.is_ok(){api.dirty_library();api.invalidate_cached_tracks(&text(&m,"id"));}
             if kind==Work::Recent {
                 if let Ok(response)=&result {api.remember_tracks(crate::spotify::RECENT_ID,response,0);}
@@ -337,7 +373,11 @@ fn run(out:Out,rx:Receiver<Input>,tx:SyncSender<Input>,mut force:bool){
             "playlists"=>out.post(api.playlists(yes(&m,"force"))),
             "pin"=>out.post(api.pin_change(&m).unwrap_or_else(||r#"{"t":"pins","ok":false,"msg":"Couldn’t save favourites. Try again."}"#.into())),
             "tracks" if text(&m,"id")!="liked"=>background.queue(&mut api,Work::Tracks,m),
-            "tracks"=>{let id=text(&m,"id");let offset=num(&m,"offset");let result=api.liked_page(offset);
+            "tracks"=>{let id=text(&m,"id");let offset=num(&m,"offset");
+                if offset==0 {
+                    if let Some(hit)=api.fresh_tracks(&id){out.post(hit);continue}
+                }
+                let result=api.liked_page(offset);
                 if let Ok(response)=&result {api.remember_tracks(&id,response,offset as usize);}
                 out.post(result.unwrap_or_else(|e|{
                     if offset==0 {

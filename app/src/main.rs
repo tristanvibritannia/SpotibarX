@@ -541,7 +541,7 @@ fn show_panel(app: &mut App) {
         show_shadow(app);
     }
     // Playlists change rarely; check again when the flyout opens after a while.
-    if app.ui.signed_in() && app.playlists_at.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
+    if app.ui.signed_in() && app.playlists_at.is_none_or(|t| t.elapsed() > Duration::from_secs(library_cache::FRESH_FOR)) {
         request_library(app, false);
     }
     know_songs(app);
@@ -605,7 +605,7 @@ fn schedule_cache_refresh(app: &App) {
     unsafe {
         let _ = KillTimer(Some(app.panel), T_CACHE_REFRESH);
         if !panel_visible(app) || app.fade_to == 0.0 || !app.ui.signed_in() { return; }
-        let library = !app.library_loading && app.ui.playlists_msg.as_ref().is_some_and(|m|m.ends_with(" · Saved copy"));
+        let library = app.ui.playlists_retry_at.is_none() && !app.library_loading && app.ui.playlists_msg.as_ref().is_some_and(|m|m.ends_with(" · Saved copy"));
         let list = if let View::Playlist(i)=app.ui.view {
             app.ui.playlist(i).and_then(|p|app.ui.tracks.get(&p.id)).is_some_and(|t|
                 !t.loading && t.msg.as_ref().is_some_and(|m|m.starts_with("Saved copy")))
@@ -1028,7 +1028,7 @@ fn lyrics_ready(app: &mut App) {
 fn lookup_playing_track(app: &mut App) {
     let n=&app.ui.now;
     if n.active && n.uri != app.cover_lookup && n.uri.starts_with("spotify:track:") &&
-        (n.img.is_empty() || panel_visible(app) && (app.cover_thumbnail || app.ui.add_to().is_some() || app.ui.view == View::Lyrics && n.album_name.is_empty())) &&
+        ((n.img.is_empty() && (panel_visible(app) || !n.paused && app.band.is_some())) || panel_visible(app) && (app.cover_thumbnail || app.ui.add_to().is_some() || app.ui.view == View::Lyrics && n.album_name.is_empty())) &&
         engine::try_send(format!(r#"{{"t":"trackCover","uri":{}}}"#,js(&n.uri))) {
         app.cover_lookup.clone_from(&n.uri);
         app.ui.now.details_pending=true;
@@ -1095,11 +1095,11 @@ fn know_songs(app: &mut App) {
     } else if app.ui.home.is_empty() {
         app.ui.home = app.last.as_ref().map(|l| l.uri.clone()).unwrap_or_default();
     }
-    if !panel_visible(app) {
+    if !panel_visible(app) || app.fade_to == 0.0 || app.ui.now.paused || app.ui.view != View::Main {
         return;
     }
     let Some(i) = app.ui.source() else { return };
-    if app.ui.playlist(i).is_some_and(|p| !app.ui.tracks.contains_key(&p.id)) {
+    if app.ui.playlist(i).is_some_and(|p| p.id != "liked" && !app.ui.tracks.contains_key(&p.id)) {
         load_tracks(app, i);
     }
 }
@@ -1568,6 +1568,13 @@ fn draw(app: &mut App) {
             }
         }
         if failed { invalidate(hwnd); }
+    }
+    // Pull one page near the end, or complete the local list for an explicit filter.
+    if app.fade_to > 0.0 && app.ui.needs_liked_page() {
+        if let Some(t)=app.ui.tracks.get_mut("liked") {
+            t.loading=engine::try_send(format!(r#"{{"t":"tracks","id":"liked","offset":{}}}"#,t.items.len()));
+            if !t.loading {t.more=false; t.msg=Some("Reopen to load more songs.".into());}
+        }
     }
     flush_images(app);
     tell_caret(app);
@@ -2269,6 +2276,7 @@ fn on_engine(app: &mut App, raw: &str) {
             let offset = v.get("offset").and_then(Value::u64).unwrap_or(0) as usize;
             if id == "liked" && offset > 0 {
                 let Some(t)=app.ui.tracks.get_mut(&id).filter(|t|t.more && t.items.len()==offset) else{return};
+                t.loading=false;
                 t.items.extend(items);
                 t.more=more;
                 t.ask=ask;
@@ -2279,14 +2287,7 @@ fn on_engine(app: &mut App, raw: &str) {
             } else {
                 app.ui.tracks.insert(id.clone(), Tracks { items, readable, loading: false, more, ask, msg });
             }
-            if id == "liked" && more {
-                if let Some(t)=app.ui.tracks.get_mut(&id) {
-                    if !engine::try_send(format!(r#"{{"t":"tracks","id":"liked","offset":{}}}"#,t.items.len())) {
-                        t.more=false;
-                        t.msg=Some("Couldn’t load the remaining songs.".into());
-                    }
-                }
-            }
+
             app.ui.look();
             read_library(app);
             lookup_playing_track(app);
@@ -3737,7 +3738,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         let _ = KillTimer(Some(hwnd),T_CACHE_REFRESH);
                         with(|app| {
                             if !panel_visible(app) || app.fade_to==0.0 || !app.ui.signed_in(){return}
-                            if app.ui.playlists_msg.as_ref().is_some_and(|m|m.ends_with(" · Saved copy")) {
+                            if app.ui.playlists_retry_at.is_none() && app.ui.playlists_msg.as_ref().is_some_and(|m|m.ends_with(" · Saved copy")) {
                                 request_library(app,false);
                             }
                             if let View::Playlist(i)=app.ui.view {

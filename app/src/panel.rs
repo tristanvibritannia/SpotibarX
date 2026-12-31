@@ -898,6 +898,13 @@ impl Ui {
     }
 
     /// Which places of the playlist open are in view.
+    pub fn needs_liked_page(&self) -> bool {
+        let View::Playlist(i)=self.view else{return false};
+        self.playlist(i).is_some_and(|p|p.id=="liked") &&
+            self.tracks.get("liked").is_some_and(|t|t.more && !t.loading &&
+                (self.sifted() || self.songs_in_view().end + 8 >= t.items.len()))
+    }
+
     fn songs_in_view(&self) -> std::ops::Range<usize> {
         let first = ((self.scroll - INSET) / SONG_ROW).floor().max(0.0) as usize;
         let last = ((self.scroll + self.list_height) / SONG_ROW).ceil() as usize + 1;

@@ -41,7 +41,7 @@ fn track(t:&Value)->String{
 // Aux separates searches and song-list cooldowns. Scope other Web API limits to
 // the affected endpoint family too, instead of disabling all library/playback reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Route { Profile, Playlists, PlaylistItems, SavedTracks, Search, Catalog, Playback, Recent, Queue, Other }
+enum Route { Profile, Playlists, PlaylistItems, SavedTracks, Search, Catalog, Playback, Recent, Queue, Other, Token }
 impl Route {
     fn of(path: &str) -> Self {
         let path = path.split('?').next().unwrap_or(path);
@@ -53,8 +53,8 @@ impl Route {
             "/v1/me/player/recently-played" => Self::Recent,
             "/v1/me/player/queue" => Self::Queue,
             p if p.starts_with("/v1/playlists/") => Self::PlaylistItems,
-            p if p.starts_with("/v1/tracks/") => Self::Catalog,
-            p if p.starts_with("/v1/me/player/") => Self::Playback,
+            p if p.starts_with("/v1/tracks/") || p.starts_with("/v1/artists/") || p.starts_with("/v1/albums/") => Self::Catalog,
+            p if p == "/v1/me/player" || p.starts_with("/v1/me/player/") => Self::Playback,
             _ => Self::Other,
         }
     }
@@ -62,14 +62,24 @@ impl Route {
 #[derive(Clone, Copy, Debug)]
 struct Limit { until: Instant, quota: bool }
 impl Limit {
+    fn decode(saved: &str, now: u64) -> Option<Self> {
+        let (deadline, flag) = saved.split_once(':')?;
+        let left = deadline.parse::<u64>().ok()?.checked_sub(now)?;
+        if left == 0 { return None; }
+        Some(Self { until: Instant::now().checked_add(Duration::from_secs(left))?, quota: flag == "1" })
+    }
+    fn encode(self, now: u64) -> String {
+        // Round upward across the seconds-only wall clock boundary.
+        format!("{}:{}", now.saturating_add(self.remaining()).saturating_add(1), u8::from(self.quota))
+    }
     fn remaining(self) -> u64 {
         let d = self.until.saturating_duration_since(Instant::now());
         d.as_secs() + u64::from(d.subsec_nanos() != 0)
     }
 }
 fn quota_exceeded(body: &[u8]) -> bool {
-    parse(body).and_then(|v| v.get("error")?.get("reason")?.str().map(str::to_owned))
-        .is_some_and(|r| r == "QUOTA_EXCEEDED")
+    parse(body).is_some_and(|v| [&v, get(&v, "error")].iter()
+        .any(|item| text(item, "reason") == "QUOTA_EXCEEDED"))
 }
 pub fn wait_text(seconds: u64) -> String {
     if seconds >= 86400 { format!("{}d {}h", seconds/86400, seconds%86400/3600) }
@@ -86,12 +96,13 @@ fn join_rows(lists: &str, liked: &str) -> String {
 #[derive(Default)]
 pub struct Api{
     client:String,refresh:String,access:String,until:Option<Instant>,proof:String,state:String,
-    limits:Arc<Mutex<[Option<Limit>;10]>>,scope:Option<String>,pending_user:String,pub different_account:bool,liked_uris:Vec<String>,
+    limits:Arc<Mutex<[Option<Limit>;11]>>,scope:Option<String>,pending_user:String,pub different_account:bool,liked_uris:Vec<String>,
     user:String, profile_verified:bool, snapshot:Option<Snapshot>,
     pub product:String,pub rotated:Option<String>,pub revoked:bool,pub pending:Option<Value>,
     transient_token_failure:bool,
     token_generation:u64,
     retry_only:bool,
+    devices: Option<(Instant,Value)>,
 }
 impl Api{
     fn cache_key(&self) -> Option<String> {
@@ -162,6 +173,17 @@ impl Api{
             cache.save(&path,&key,&user);
         }
     }
+    pub fn fresh_tracks(&mut self, id: &str) -> Option<String> {
+        if !self.owns_cached_list(id) || self.snapshot.as_ref()?.dirty {return None}
+        let (key,user)=self.row_binding()?;
+        let cache=RowCache::load(&crate::store::library_rows_path(),&key,&user);
+        let row=cache.get(id)?;
+        if !row.complete || library_cache::now().checked_sub(row.fetched)? >= library_cache::FRESH_FOR {return None}
+        if id=="liked" {
+            self.liked_uris=json::parse(&row.items)?.array().iter().map(|r|text(r,"uri")).collect();
+        }
+        Some(format!(r#"{{"t":"tracks","id":{},"offset":0,"readable":true,"more":false,"items":{}}}"#,js(id),row.items))
+    }
     pub fn cached_tracks(&self,id:&str,status:u32)->Option<String>{
         if !(status==0 || status==429 || (500..600).contains(&status)) || !self.owns_cached_list(id){return None}
         let (key,user)=self.row_binding()?;
@@ -169,7 +191,7 @@ impl Api{
         let row=cache.get(id)?;
         let kind=if id==RECENT_ID {"recent"}else{"tracks"};
         Some(format!(r#"{{"t":{},"id":{},"offset":0,"readable":true,"more":false,"items":{},"msg":{}}}"#,
-            js(kind),js(id),row.items,js(&row.label())))
+            js(kind),js(id),row.items,js(&if status==429 {format!("{} · {}",self.tracks_error(id,status),row.label())} else {row.label()})))
     }
     pub fn invalidate_cached_tracks(&self,id:&str){
         if let Some((key,user))=self.row_binding(){
@@ -217,6 +239,7 @@ impl Api{
         if ok && !more {
             // A fresh OAuth sign-in may belong to another account; never show its predecessor's rows.
             self.snapshot = None;
+            self.devices = None;
             self.user.clear();
             self.product.clear();
             self.profile_verified = false;
@@ -231,7 +254,9 @@ impl Api{
     fn exchange(&mut self,params:&str)->bool{
         let body=format!("client_id={}&{params}",enc(&self.client));
         self.transient_token_failure=false;
-        let Some((status,b,_))=http("accounts.spotify.com","/api/token","POST","",&body) else{self.transient_token_failure=true;return false};
+        if self.limit(Route::Token).is_some() {return false}
+        let Some((status,b,retry))=http("accounts.spotify.com","/api/token","POST","",&body) else{self.transient_token_failure=true;return false};
+        if status==429 { self.throttle(Route::Token, &b, retry); return false; }
         self.transient_token_failure=(500..600).contains(&status);
         let Some(v)=parse(&b) else{return false};
         if status!=200{
@@ -241,7 +266,11 @@ impl Api{
         let token=text(&v,"access_token");
         if token.is_empty() || token.len()>8192{return false}
         if self.pending.is_some() && params.starts_with("grant_type=authorization_code"){
-            let new=http("api.spotify.com","/v1/me","GET",&token,"").and_then(|(s,b,_)|if s==200{parse(&b)}else{None}).map(|v|text(&v,"id")).unwrap_or_default();
+            if self.limit(Route::Profile).is_some() {return false}
+            let Some((status,profile,wait))=http("api.spotify.com","/v1/me","GET",&token,"") else{return false};
+            if status==429 {self.throttle(Route::Profile,&profile,wait);}
+            if status!=200 {return false}
+            let new=parse(&profile).map(|v|text(&v,"id")).unwrap_or_default();
             if new.is_empty() || self.pending_user!=new{
                 self.different_account = !new.is_empty();
                 return false
@@ -282,36 +311,41 @@ impl Api{
         (!l.quota && l.remaining()<=30).then_some(l.until)
     }
     fn limit(&self, route: Route) -> Option<Limit> {
-        self.limits.lock().ok()?.get(route as usize).copied().flatten().filter(|l| l.remaining() > 0)
+        let mut limits = self.limits.lock().ok()?;
+        let slot = &mut limits[route as usize];
+        if slot.is_none() && !cfg!(test) {
+            *slot = Limit::decode(&crate::store::get_str(&format!("Wait{route:?}")), library_cache::now());
+        }
+        slot.filter(|l| l.remaining() > 0)
+    }
+    fn throttle(&self, route: Route, body: &[u8], retry: u64) {
+        let quota = quota_exceeded(body);
+        let delay = Duration::from_secs(retry.max(1));
+        let Some(until) = Instant::now().checked_add(delay) else { return };
+        if let Ok(mut limits) = self.limits.lock() {
+            let slot = &mut limits[route as usize];
+            let mut limit = Limit { until, quota };
+            if let Some(old) = slot.filter(|l| l.remaining() > 0) {
+                limit.until = limit.until.max(old.until);
+                limit.quota |= old.quota;
+            }
+            *slot = Some(limit);
+            if !cfg!(test) {
+                crate::store::set_str(&format!("Wait{route:?}"), &limit.encode(library_cache::now()));
+            }
+        }
     }
     fn call(&mut self,path:&str,method:&str,body:&str)->Result<Value,u32>{
         let route = Route::of(path);
         if self.limit(route).is_some() { return Err(429) }
         let mut refreshed = self.retry_only;
-        let mut retried = false;
         loop {
             if !self.token(){return Err(401)}
+            if self.limit(route).is_some() { return Err(429); }
             let (s,b,retry)=http("api.spotify.com",path,method,&self.access,body).ok_or(0u32)?;
             if s==401 && !refreshed { self.until=None; refreshed=true; continue }
             if s==429 {
-                let quota = quota_exceeded(&b);
-                let delay = Duration::from_secs(retry.max(1));
-                if let Ok(mut limits)=self.limits.lock() {
-                    let next=Instant::now().checked_add(delay).map(|until| Limit {until, quota});
-                    let old=limits[route as usize];
-                    limits[route as usize]=match (old,next) {
-                        (Some(a),Some(b)) if a.until>b.until => Some(a),
-                        (_,b)=>b,
-                    };
-                }
-                // As in Aux: a short transient GET can be retried once. Never automatically
-                // retry a quota error, a search, a mutation or a long cooldown.
-                if !quota && route != Route::Search && method=="GET" && !retried && retry<=30 {
-                    retried=true;
-                    std::thread::sleep(delay);
-                    if self.limit(route).is_some(){return Err(429)}
-                    continue
-                }
+                self.throttle(route, &b, retry);
                 return Err(429)
             }
             if !(200..300).contains(&s){return Err(s)}
@@ -345,7 +379,7 @@ impl Api{
     }
     pub fn tracks_error(&self, id: &str, status: u32) -> String {
         if status==429 {
-            self.limited_message(if id=="liked" {Route::SavedTracks} else {Route::PlaylistItems})
+            self.limited_message(if id=="liked" {Route::SavedTracks} else if id==RECENT_ID {Route::Recent} else {Route::PlaylistItems})
                 .unwrap_or_else(|| library_error(status).into())
         } else { "Couldn’t load the songs.".into() }
     }
@@ -392,6 +426,34 @@ impl Api{
     pub fn dirty_library(&mut self){
         if let Some(cache)=&mut self.snapshot{cache.dirty=true;}
         self.save_snapshot();
+    }
+    // Store only projected metadata, never credentials, playback state, or raw query text.
+    // Direct-mapped slots bound both file count and disk use. Always compare the full key.
+    fn metadata_slot(&self, request: &str) -> Option<(String,std::path::PathBuf)> {
+        let (_,user)=self.row_binding()?;
+        let key=challenge(&format!("{}:{user}:{request}",self.client))?;
+        let slot=key.as_bytes().iter().fold(0usize,|n,b|(n*33+*b as usize)%64);
+        Some((key,crate::store::metadata_dir().join(format!("{slot}.json"))))
+    }
+    pub fn cached_metadata(&self, request:&str, fresh:u64)->Option<String>{
+        use std::io::Read;
+        let (key,path)=self.metadata_slot(request)?;
+        let mut raw=String::new();
+        std::fs::File::open(path).ok()?.take(65537).read_to_string(&mut raw).ok()?;
+        if raw.len()>65536 {return None}
+        let v=json::parse(&raw)?;
+        if text(&v,"key")!=key || library_cache::now().checked_sub(num(&v,"at"))? >= fresh {return None}
+        let data=text(&v,"data");
+        json::parse(&data)?;
+        Some(data)
+    }
+    pub fn save_metadata(&self, request:&str, data:&str){
+        let Some((key,path))=self.metadata_slot(request) else{return};
+        let raw=format!(r#"{{"key":{},"at":{},"data":{}}}"#,js(&key),library_cache::now(),js(data));
+        if raw.len()>65536 || std::fs::create_dir_all(crate::store::metadata_dir()).is_err(){return}
+        let temp=path.with_extension("tmp");
+        if std::fs::write(&temp,raw).is_ok(){let _=std::fs::rename(&temp,path);}
+        let _=std::fs::remove_file(temp);
     }
     pub fn track_details(&mut self,uri:&str)->Result<(String,String,String),u32>{
         let id=uri.strip_prefix("spotify:track:").ok_or(0u32)?;
@@ -457,6 +519,22 @@ impl Api{
         // Never replace known-good playlist rows with an unsuccessful listing.
         if let Ok(lists)=&lists {
             if !user.is_empty() {
+                // Invalidate only changed rows, including a changed Liked Songs head.
+                if let (Some(old),Some((key,owner)))=(&self.snapshot,self.row_binding()) {
+                    if old.lists!=*lists || old.liked!=liked_row {
+                        let path=crate::store::library_rows_path();
+                        let mut cache=RowCache::load(&path,&key,&owner);
+                        if old.liked!=liked_row {cache.remove("liked");}
+                        if let (Some(Value::Array(before)),Some(Value::Array(after)))=(json::parse(&old.lists),json::parse(lists)){
+                            let versions:std::collections::HashMap<_,_>=after.iter().map(|p|(text(p,"id"),text(p,"snapshot"))).collect();
+                            for p in &before {
+                                let id=text(p,"id");
+                                if versions.get(&id)!=Some(&text(p,"snapshot")) {cache.remove(&id);}
+                            }
+                        }
+                        cache.save(&path,&key,&owner);
+                    }
+                }
                 self.snapshot=Some(Snapshot{user,product:self.product.clone(),lists:lists.clone(),liked:liked_row.clone(),fetched:library_cache::now(),dirty:profile_failed||liked_failed});
                 self.save_snapshot();
             }
@@ -549,19 +627,30 @@ impl Api{
     pub fn shuffle_start(&mut self,context:&str)->Option<usize>{
         use std::{collections::hash_map::RandomState,hash::BuildHasher};
         let id=context.strip_prefix("spotify:playlist:")?;
-        let rows=json::parse(&self.tracks(id).ok()?)?;
+        let rows=json::parse(&self.fresh_tracks(id).or_else(||self.tracks(id).ok())?)?;
         let playable:Vec<_>=get(&rows,"items").array().iter().enumerate()
             .filter(|(_,r)|track_uri(&text(r,"uri"))).map(|(i,_)|i).collect();
         let choices=if playable.len()>1 && playable[0]==0{&playable[1..]}else{&playable[..]};
         (!choices.is_empty()).then(||choices[RandomState::new().hash_one(context) as usize % choices.len()])
     }
-    pub fn play(&mut self,m:&Value,name:&str)->Result<(),u32>{
+    pub fn devices(&mut self) -> Result<Value,u32> {
+        if !self.has_scope("user-read-playback-state") {return Err(403)}
+        if let Some((at,v))=&self.devices {
+            if at.elapsed() < Duration::from_secs(15) {return Ok(v.clone())}
+        }
         let devices=self.read("/v1/me/player/devices")?;
+        self.devices=Some((Instant::now(),devices.clone()));
+        Ok(devices)
+    }
+    pub fn play(&mut self,m:&Value,name:&str)->Result<(),u32>{
+        let devices=self.devices()?;
         let id=device(&devices,name).ok_or(404u32)?;
         let path=format!("/v1/me/player/play?device_id={}",enc(&id));
         let body=play_body(m);
         let context=text(m,"context");
-        match self.call(&path,"PUT",&body){
+        let result=self.call(&path,"PUT",&body);
+        if matches!(result,Err(404)) {self.devices=None;}
+        match result{
             // Collection is not a documented Web API context. Some servers accept it, but
             // if rejected, play the saved tracks explicitly on the same verified device.
             Err(400) if crate::panel::is_liked(&context)=>{
@@ -713,6 +802,24 @@ mod tests{
         assert!(recent_response(&Value::Object(vec![("items".into(),Value::Array(vec![Value::Null;51]))])).is_err());
     }
     #[test] fn pkce_vector(){assert_eq!(challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").unwrap(),"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");}
+    #[test]
+    fn mocked_quota_blocks_calls_and_survives_restart() {
+        let mut api=Api::default();
+        api.throttle(Route::Playback, br#"{"error":{"status":429,"reason":"QUOTA_EXCEEDED"}}"#,14100);
+        api.throttle(Route::Playback, b"{}", 2);
+        let saved=api.limit(Route::Playback).unwrap().encode(100);
+        assert!(api.playback_retry_at().is_none());
+        assert_eq!(api.read("/v1/me/player/devices"),Err(429));
+        let mut reopened=Api::default();
+        reopened.limits.lock().unwrap()[Route::Playback as usize]=Limit::decode(&saved,101);
+        assert_eq!(reopened.call("/v1/me/player","PUT","{}"),Err(429));
+        assert!(reopened.playback_retry_at().is_none());
+        assert!(Limit::decode(&saved,14202).is_none());
+        assert!(quota_exceeded(br#"{"reason":"QUOTA_EXCEEDED"}"#));
+        api.throttle(Route::Search,b"{}",30);
+        assert!(!api.limit(Route::Search).unwrap().quota);
+        assert_eq!(api.read("/v1/search?q=a"),Err(429));
+    }
     #[test] fn independent_route_limits_and_quota_detection() {
         let api=Api::default();
         let limit=Limit{until:Instant::now()+Duration::from_secs(7200),quota:true};

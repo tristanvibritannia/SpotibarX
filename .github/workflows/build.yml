@@ -177,6 +177,51 @@ jobs:
           npm test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  attest_existing_v310:
+    # One-time signature of the already published, unchanged executable.
+    # This is a release-integrity claim, not a claim that this run built it.
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name == 'push' &&
+      github.event.head_commit.message == 'Attest published SpotibarX v3.1.0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Match the release to its original successful build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          build_sha=037a8684686290ab90610aa01ed9833b0148741b
+          run_id=52965617111
+          expected=a9d08844ccbef88e41e73d67e17cebee7f22d17dfbb076030640e4fcd183f680
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/v3.1.0" --jq .sha)" = "$build_sha"
+          test "$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha,headBranch,conclusion --jq '[.headSha,.headBranch,.conclusion] | join(" ")')" = "$build_sha main success"
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name SpotibarX-exe --dir original
+          gh release download v3.1.0 --repo "$GITHUB_REPOSITORY" --pattern SpotibarX.exe --dir published
+          cmp original/SpotibarX.exe published/SpotibarX.exe
+          printf '%s  published/SpotibarX.exe\n' "$expected" | sha256sum --check
+          jq -n --arg sha "$build_sha" --arg run "$run_id" --arg tag v3.1.0 \
+            '{releaseTag:$tag,originalBuildCommit:$sha,originalBuildRunId:$run,claim:"Published executable is byte-identical to the artifact of the successful original build"}' > release-integrity.json
+      - name: Sign the verified existing release artifact
+        uses: actions/attest@v4
+        with:
+          subject-path: published/SpotibarX.exe
+          predicate-type: https://github.com/tristanvibritannia/SpotibarX/release-integrity/v1
+          predicate-path: release-integrity.json
+      - name: Verify the GitHub signature
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify published/SpotibarX.exe --repo "$GITHUB_REPOSITORY" --predicate-type https://github.com/tristanvibritannia/SpotibarX/release-integrity/v1 --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml"
+
   release:
     needs: [build, e2e]
     # Releases require owner approval. The version-specific release merge titles support
@@ -187,14 +232,28 @@ jobs:
       ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
        (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v2.0.0') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.0.0') || github.event.head_commit.message == 'Publish approved SpotibarX v3.1.0')))
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/download-artifact@v6
         with:
           name: SpotibarX-exe
           path: dist
+      - name: Generate build provenance for the release executable
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/SpotibarX.exe
+      - name: Verify the build provenance
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify dist/SpotibarX.exe --repo $env:GITHUB_REPOSITORY --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/build.yml"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish a release for this commit
         shell: pwsh
         env:
@@ -243,6 +302,7 @@ jobs:
           $notes
           "@
           }
+          $notes += "`n`nGitHub artifact attestation: verify with gh attestation verify SpotibarX.exe --repo $env:GITHUB_REPOSITORY"
           $notes += "`n`nSHA-256 (SpotibarX.exe): $hash"
           gh release create $tag dist/SpotibarX.exe dist/SpotibarX.exe.sha256 --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title $title --notes $notes --latest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

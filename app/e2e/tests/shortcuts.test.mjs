@@ -290,6 +290,7 @@ test('shortcuts are SpotibarX’s only while it is signed in, and a stored value
   await open(app);
   for (const r of [NEXT, PREVIOUS, UP, DOWN]) assert.equal((await app.control(r.id)).value, NONE);
   await app.press(ID.back);
+  await app.press('Account');
   await app.press('Sign out');
   await app.waitFor('Sign in');
   await until(() => free(PLAY.n), 'signing out to let go of the shortcut');

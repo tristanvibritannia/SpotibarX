@@ -108,6 +108,7 @@ test('signing out holds when Spotify answers an earlier request afterwards', asy
   await until(() => t.fake.find('POST', '/api/token').length > asked, 'SpotibarX to ask for a new token');
   await app.press(ID.back);
   await app.press(ID.settings);
+  await app.press('Account');
   await app.press(ID.signOut);
   await app.waitFor('Sign in');
   release();
@@ -120,6 +121,7 @@ test('signing out keeps the Client ID, so signing in again only takes Continue',
   const app = await t.start({ signedIn: true, settings: { Theme: 1 } });
   await app.waitFor('Playlist 1, 5 songs');
   await app.press('Settings');
+  await app.press('Account');
   await app.press('Sign out');
   await app.waitFor('Sign in');
   assert.equal(await storedToken(), null);

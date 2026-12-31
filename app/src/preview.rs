@@ -19,7 +19,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::band;
 use crate::gfx::{self, Gfx, Paint, Rgb, Theme};
 use crate::glass::Sheet;
-use crate::panel::{Flags, Found, Img, Playing, Playlist, Status, Track, Tracks, Ui, View, Act};
+use crate::panel::{Flags, Found, Img, Playing, Playlist, Status, Track, Tracks, Ui, View, Act, Section};
 
 thread_local! {
     static WANTED: Cell<bool> = const { Cell::new(false) };
@@ -674,6 +674,7 @@ pub fn run(dir: Option<&String>) {
     }));
     results.push(flyout(&g,&dir,"mockup-theme-open",true,|ui| {
         ui.view=View::Settings;
+        ui.section=Section::Appearance;
         ui.flags.theme=2;
         ui.theme_open=true;
         ui.flags.startup=false;
@@ -875,11 +876,44 @@ pub fn run(dir: Option<&String>) {
     }));
     results.push(flyout(&g, &dir, "amoled-settings", true, |ui| { ui.view = View::Settings; ui.flags.theme = 3; }));
     results.push(flyout(&g, &dir, "amoled-playing", true, |ui| { ui.now = playing(false); ui.flags.theme = 3; }));
+    // Review the conditional controls together, using synthetic debug data only.
+    for (theme,dark,label) in [(1,false,"light"),(2,true,"dark"),(3,true,"amoled")] {
+        for (section,name) in [(Section::General,"general"),(Section::Appearance,"appearance"),(Section::Account,"account")] {
+            results.push(flyout(&g,&dir,&format!("redesign-settings-{name}-{label}"),dark,|ui|{
+                ui.flags.theme=theme;
+                ui.view=View::Settings;
+                ui.section=section;
+            }));
+        }
+        for (name,view) in [("queue",View::Queue),("recent",View::Recent)] {
+            results.push(flyout(&g,&dir,&format!("redesign-{name}-{label}"),dark,|ui|{
+                ui.flags.theme=theme;
+                ui.view=view;
+                ui.now=playing(false);
+                let items=ui.tracks["p0"].items.iter().take(6).cloned().collect();
+                if view==View::Queue {ui.queue.items=items;}else{ui.recent.items=items;}
+            }));
+        }
+        for (name,menu) in [("controls",false),("timer-menu",true)] {
+            results.push(flyout(&g,&dir,&format!("redesign-{name}-{label}"),dark,|ui|{
+                ui.flags.theme=theme;
+                ui.flags.lyrics=true;
+                ui.now=Playing {name:"After Hours".into(),artists:"Example artist".into(),uri:"spotify:track:new".into(),..playing(false)};
+                ui.sleep_until=Some(Instant::now()+std::time::Duration::from_secs(905));
+                if menu{ui.picker.show(true,true);}
+            }));
+        }
+        results.push(flyout(&g,&dir,&format!("redesign-lyrics-tip-{label}"),dark,|ui|{
+            ui.flags.theme=theme;
+            ui.view=View::Settings;
+            ui.hover=Some(Act::LyricsEnabled);
+        }));
+    }
     for (name,theme) in [("options-light",1),("options-dark",2),("options-amoled",3)] {
         results.push(flyout(&g,&dir,name,theme!=1,|ui|{
             ui.now=playing(false);
             ui.flags.theme=theme;
-            ui.picker.show(true);
+            ui.picker.show(true,true);
         }));
     }
     results.push(flyout(&g, &dir, "amoled-volume", true, |ui| {
@@ -907,6 +941,7 @@ pub fn run(dir: Option<&String>) {
     results.push(flyout(&g, &dir, "focus-settings", true, |ui| {
         ui.view = View::Settings;
         ui.keyboard = true;
+        ui.section=Section::Appearance;
         ui.theme_open = true;
         ui.focus = Some(Act::Theme(2));
     }));

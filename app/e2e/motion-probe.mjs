@@ -34,6 +34,7 @@ try {
   await stage('row highlight',async()=>{const c=await app.waitFor('Playlist 1, 5 songs');await driver.cmd('hover-control '+c.id);});
   await stage('scroll',()=>app.wheel(-3));
   await stage('screen slide',()=>app.press('Settings'));
+  await stage('appearance',()=>app.press('Appearance'));
   await stage('switch on',async()=>{const c=await app.waitFor('Progress line'); await driver.cmd('mouse-control '+c.id);});
   await stage('switch off',async()=>{const c=await app.waitFor('Progress line'); await driver.cmd('mouse-control '+c.id);});
   await stage('screen back',()=>app.press('Back'));

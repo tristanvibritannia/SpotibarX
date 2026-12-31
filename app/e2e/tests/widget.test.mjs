@@ -483,6 +483,7 @@ test('title pixels scroll with Windows animations disabled, and stop when Scroll
   const initial = await frame();
   await until(async () => (await frame()) !== initial, 'the title pixels to scroll without Windows animations', { timeout: 8000 });
   await app.press('Settings');
+  await app.press('Appearance');
   await app.press('Scroll title');
   await until(() => regValue('BandScroll') === 0, 'the scroll setting to be saved');
   await app.hide();

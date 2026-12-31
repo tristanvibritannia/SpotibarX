@@ -26,6 +26,7 @@ const all = (on, lines = LINES) => Object.fromEntries(Object.keys(lines).map(k =
 test('Glass toggles live in monochrome Settings without a player', async () => {
   const app = await t.start();
   await app.press(ID.settings);
+  await app.press('Appearance');
   const settings = { header: 9, foot: 304 };
   for (const theme of ['Light theme', 'Dark theme']) {
     await app.press('Theme');
@@ -51,6 +52,7 @@ for (const [name, theme] of [['light', 1], ['dark', 2]]) {
 
     // Turned on while open, it changes at once, on every screen.
     await app.press(ID.settings);
+  await app.press('Appearance');
     await app.press('Glass');
     const settings = { header: 9, foot: 304 };
     await until(async () => (await app.shadow()).visible, 'the shadow');
@@ -77,6 +79,7 @@ for (const [name, theme] of [['light', 1], ['dark', 2]]) {
     assert.deepEqual(await glassy(app), all(true), 'after a restart');
 
     await app.press(ID.settings);
+  await app.press('Appearance');
     await app.press('Glass');
     await app.press(ID.back);
     assert.deepEqual(await glassy(app), all(false), 'solid again once off');
@@ -115,6 +118,7 @@ test('Glass, asked to open while it is already open, comes back solid enough to 
 test('AMOLED stays pure black even with Glass enabled, then restores Glass', async () => {
   const app = await t.start();
   await app.press(ID.settings);
+  await app.press('Appearance');
   await app.press('Glass');
   await until(async () => (await app.shadow()).visible, 'glass shadow');
   await app.press('Theme');

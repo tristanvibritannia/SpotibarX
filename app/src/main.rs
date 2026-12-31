@@ -53,7 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use gfx::{Gfx, Paint, Surface, Theme};
 use windows_numerics::Matrix3x2;
 use json::Value;
-use panel::{Act, Found, Playlist, Status, Track, Tracks, Ui, View};
+use panel::{Act, Found, Playlist, Section, Status, Track, Tracks, Ui, View};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_ENGINE: u32 = WM_APP + 2;
@@ -2664,6 +2664,7 @@ fn choose_option(app:&mut App,i:usize){
         }
         Action::Lookup(kind)=>ui.picker.resolve(kind,&ui.now.uri,ui.now.details_pending),
         Action::Devices=>ui.picker.load("devices","","Spotify Connect",0),
+        Action::Sleep=>{act(app,Act::SleepMenu);return;}
         Action::Transfer(id)=>ui.picker.load("connect",&id,"Spotify Connect",0),
         Action::Album(id,name)=>ui.picker.load("album",&id,&name,0),
         Action::Play(album,id)=>{
@@ -2771,16 +2772,17 @@ fn act(app: &mut App, a: Act) {
                 app.ui.lyric_manual = None;
             }
         }
-        Act::Options if app.ui.signed_in() => {
+        Act::Options if app.ui.signed_in() || app.ui.sleep_active() => {
             app.ui.sleep_open=false;
             app.ui.vol_open=false;
-            app.ui.picker.show(n.active && spotify::track_uri(&n.uri));
-            app.ui.focus=Some(Act::Choice(0));
+            let signed_in=app.ui.signed_in();
+            app.ui.picker.show(signed_in && n.active && spotify::track_uri(&n.uri),signed_in);
+            app.ui.focus=Some(if signed_in {Act::Choice(0)}else{Act::SleepMenu});
             app.ui.hover=None;
             invalidate(app.panel);
             return;
         }
-        Act::Choice(i) if app.ui.picker.open && app.ui.signed_in() => {
+        Act::Choice(i) if app.ui.picker.open => {
             choose_option(app,i);
             return;
         }
@@ -2789,9 +2791,10 @@ fn act(app: &mut App, a: Act) {
             app.ui.vol_open = !app.ui.vol_open;
         }
         Act::SleepMenu if app.ui.signed_in() || app.ui.sleep_active() => {
+            app.ui.picker.close();
             app.ui.vol_open=false;
             app.ui.sleep_open = !app.ui.sleep_open;
-            app.ui.focus=Some(if !app.ui.sleep_open{Act::SleepMenu}else if app.ui.signed_in(){Act::SleepMinutes(15)}else{Act::SleepCancel});
+            app.ui.focus=Some(if !app.ui.sleep_open{Act::Options}else if app.ui.signed_in(){Act::SleepMinutes(15)}else{Act::SleepCancel});
             if app.ui.sleep_open{unsafe{let _=KillTimer(Some(app.panel),T_CARET);}}
         }
         Act::SleepAdjust(up) if app.ui.sleep_open && app.ui.signed_in() => {
@@ -2801,22 +2804,22 @@ fn act(app: &mut App, a: Act) {
             app.ui.sleep_track=None;
             arm_sleep(app,Instant::now()+Duration::from_secs(u64::from(app.ui.minutes)*60));
             app.ui.sleep_open=false;
-            app.ui.focus=Some(Act::SleepMenu);
+            app.ui.focus=Some(Act::Options);
         }
         Act::SleepEnd if app.ui.sleep_open && app.ui.signed_in() && n.active && n.dur_ms>0.0 => {
             app.ui.sleep_track=Some(n.uri.clone());
             app.ui.sleep_open=false;
-            app.ui.focus=Some(Act::SleepMenu);
+            app.ui.focus=Some(Act::Options);
         }
         Act::SleepMinutes(m) if app.ui.sleep_open && app.ui.signed_in() && panel::SLEEP_MINUTES.contains(&m) => {
             app.ui.sleep_track=None;
             arm_sleep(app,Instant::now()+Duration::from_secs(u64::from(m)*60));
             app.ui.sleep_open=false;
-            app.ui.focus=Some(Act::SleepMenu);
+            app.ui.focus=Some(Act::Options);
         }
         Act::SleepCancel if app.ui.sleep_open => {
             cancel_sleep(app);
-            app.ui.focus=Some(Act::SleepMenu);
+            app.ui.focus=Some(Act::Options);
         }
         Act::AllowLiked => engine::send("{\"t\":\"liked\"}".into()),
         Act::AddSong if !app.ui.adding => {
@@ -2847,8 +2850,16 @@ fn act(app: &mut App, a: Act) {
             app.ui.view = View::Playlist(i);
             load_tracks(app, i);
         }
+        Act::PlaylistsTab => {
+            if app.ui.view==View::Main{return}
+            if app.ui.view==View::Queue{app.ui.clear_queue();}
+            end_search(app);
+            app.ui.view=View::Main;
+            app.ui.scroll_to(app.ui.main_scroll);
+        }
         Act::Queue => {
-            app.ui.main_scroll=app.ui.scroll;
+            if app.ui.view==View::Queue{return}
+            if app.ui.view==View::Main{app.ui.main_scroll=app.ui.scroll;}
             end_search(app);
             app.ui.clear_queue();
             app.ui.view=View::Queue;
@@ -2857,7 +2868,9 @@ fn act(app: &mut App, a: Act) {
         }
         Act::RefreshQueue => request_queue(app,true),
         Act::Recent => {
-            app.ui.main_scroll=app.ui.scroll;
+            if app.ui.view==View::Recent{return}
+            if app.ui.view==View::Main{app.ui.main_scroll=app.ui.scroll;}
+            if app.ui.view==View::Queue{app.ui.clear_queue();}
             end_search(app);
             app.ui.view=View::Recent;
             app.ui.scroll_to(0.0);
@@ -2870,7 +2883,8 @@ fn act(app: &mut App, a: Act) {
                 app.ui.songs_scroll = app.ui.scroll;
                 app.ui.sifting = true;
             } else {
-                app.ui.main_scroll = app.ui.scroll;
+                if app.ui.view==View::Main{app.ui.main_scroll=app.ui.scroll;}
+                if app.ui.view==View::Queue{app.ui.clear_queue();}
                 app.ui.view = View::Search;
                 // The playlists that didn't load last time are tried again.
                 app.ui.tracks.retain(|_, t| t.readable || t.msg.is_none());
@@ -2895,6 +2909,13 @@ fn act(app: &mut App, a: Act) {
         Act::Back if app.ui.view == View::Shortcuts => {
             stop_recording(app);
             app.ui.view = View::Settings;
+        }
+        Act::Back if app.ui.view == View::Settings => {
+            let (view,scroll)=app.ui.settings_return.take().unwrap_or((View::Main,app.ui.main_scroll));
+            app.ui.view=view;
+            app.ui.theme_open=false;
+            app.ui.scroll_to(scroll);
+            if view==View::Queue{request_queue(app,false);}
         }
         // From the search in a playlist to all of its songs.
         Act::Back if app.ui.sifting => {
@@ -2926,9 +2947,17 @@ fn act(app: &mut App, a: Act) {
             if app.ui.view == View::Main {
                 app.ui.main_scroll = app.ui.scroll;
             }
+            app.ui.settings_return=Some((app.ui.view,app.ui.scroll));
             app.ui.scroll_to(0.0);
             app.ui.flags.startup = store::starts_with_windows();
+            app.ui.section=Section::General;
             app.ui.view = View::Settings;
+        }
+        Act::SettingsSection(section) if app.ui.view==View::Settings => {
+            app.ui.section=section;
+            app.ui.theme_open=false;
+            app.ui.hover=None;
+            app.ui.focus=Some(Act::SettingsSection(section));
         }
         Act::ThemeMenu => {
             app.ui.theme_open = !app.ui.theme_open;
@@ -3000,6 +3029,7 @@ fn act(app: &mut App, a: Act) {
             sync_keys(app);
         }
         Act::SignOut => {
+            app.ui.settings_return=None;
             cancel_sleep(app);
             app.ui.clear_queue();
             app.ui.set_pins(Vec::new());
@@ -3024,6 +3054,7 @@ fn act(app: &mut App, a: Act) {
             app.ui.status_msg.clear();
         }
         Act::SpotifySetup => {
+            app.ui.settings_return=None;
             auth::cancel();
             app.ui.view = View::Main;
             app.restarts = 0;
@@ -3120,7 +3151,7 @@ fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool, repeat: boo
             VK_LEFT|VK_UP=>a.ui.move_focus(true),
             VK_RIGHT|VK_DOWN=>a.ui.move_focus(false),
             VK_RETURN|VK_SPACE if !repeat=>{
-                if let Some(Act::Choice(i))=a.ui.focus {choose_option(a,i);}
+                match a.ui.focus {Some(Act::Choice(i))=>choose_option(a,i),Some(Act::SleepMenu)=>act(a,Act::SleepMenu),_=>{}}
             }
             _=>{}
         }
@@ -3129,7 +3160,7 @@ fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool, repeat: boo
     }
     if a.ui.sleep_open {
         match key {
-            VK_ESCAPE => {a.ui.sleep_open=false;a.ui.focus=Some(Act::SleepMenu);}
+            VK_ESCAPE => {a.ui.sleep_open=false;a.ui.focus=Some(Act::Options);}
             VK_TAB => a.ui.move_focus(shift),
             VK_LEFT | VK_UP => a.ui.move_focus(true),
             VK_RIGHT | VK_DOWN => a.ui.move_focus(false),
@@ -3168,7 +3199,7 @@ fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool, repeat: boo
             Some(f) if a.ui.keyboard => {
                 act(a, f);
                 // The view changed under the focus: the new one starts at its first control.
-                if matches!(f, Act::Playlist(_) | Act::Back | Act::Settings | Act::Shortcuts | Act::Queue) {
+                if matches!(f, Act::Playlist(_) | Act::Back | Act::Settings | Act::Shortcuts | Act::Queue | Act::Recent | Act::PlaylistsTab) {
                     a.ui.focus = None;
                 } else if f == Act::VolumeMenu && a.ui.vol_open {
                     a.ui.focus = None;

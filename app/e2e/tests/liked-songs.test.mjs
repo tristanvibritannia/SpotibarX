@@ -66,7 +66,7 @@ test('Liked Songs fetches its songs’ covers, and only those in view', async ()
   // Real rendered row pixels, not merely successful HTTP requests. c1000 is a
   // solid synthetic [40, 200, 160] cover; its centre is (288, 92).
   await until(async () => {
-    const [rgb] = await app.pixels([288, 92]);
+    const [rgb] = await app.pixels([260, 92]);
     return rgb.every((v, i) => Math.abs(v - [40, 200, 160][i]) <= 2);
   }, 'the first album cover to be visible in the Liked Songs row');
 });
@@ -263,7 +263,7 @@ test('a temporarily failed Liked Songs cover appears without scrolling or playin
   await app.waitFor('Liked 1 by Singer 1');
   await until(() => t.fake.find('GET', '/image/c1000').length === 2, 'one automatic artwork retry', { timeout: 15000 });
   await until(async () => {
-    const [rgb] = await app.pixels([288, 92]);
+    const [rgb] = await app.pixels([260, 92]);
     return rgb.every((v, i) => Math.abs(v - [40, 200, 160][i]) <= 2);
   }, 'the retried cover to be drawn');
   assert.equal(t.fake.find('GET', '/image/c1000').length, 2);

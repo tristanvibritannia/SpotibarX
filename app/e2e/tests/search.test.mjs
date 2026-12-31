@@ -203,10 +203,10 @@ test('the box edits like any other: caret, selection, words, emoji, and the mous
   await app.type('\b\b');
   assert.equal(await box(app), 'bcd two ', 'an emoji goes in one press');
   // A click left of the text puts the caret at its start; a drag over it all selects it.
-  await app.mouse([310, 33]);
+  await app.mouse([283, 33]);
   await app.type('X');
   assert.equal(await box(app), 'Xbcd two ');
-  await app.mouse([310, 33], [415, 33], [500, 33]);
+  await app.mouse([283, 33], [415, 33], [500, 33]);
   await app.type('new');
   assert.equal(await box(app), 'new');
   await app.press('Clear search');

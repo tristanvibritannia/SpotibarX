@@ -19,7 +19,10 @@ use crate::motion::{Fills, Tween};
 pub const WIDTH: f32 = 560.0;
 pub const HEIGHT: f32 = 380.0;
 pub const R_SHEET: f32 = 28.0;
-const SPLIT: f32 = 253.0;
+const SPLIT: f32 = 225.0;
+const TAB_HEADER: f32 = 91.0;
+const SETTINGS_LEFT: f32 = 185.0;
+const PLAYER_LEFT: f32 = 17.0;
 const HEADER: f32 = 61.0;
 const INSET: f32 = 8.0;
 const ROW_LEFT: f32 = SPLIT + 8.0;
@@ -32,8 +35,8 @@ const SONG_ROW: f32 = 46.0;
 const HEAD_ROW: f32 = 25.0;
 pub const SEARCH_MIN: usize = 2;
 pub const OWN_SHOWN: usize = 3;
-const COVER: f32 = 184.0;
-const PLAY: f32 = 46.0;
+const COVER: f32 = 196.0;
+const PLAY: f32 = 48.0;
 const CTRL: f32 = 44.0;
 const POP_W: f32 = 220.0;
 const POP_H: f32 = 44.0;
@@ -92,6 +95,8 @@ pub enum Act {
     SearchBox,
     ClearSearch,
     Settings,
+    SettingsSection(Section),
+    PlaylistsTab,
     /// Settings: the theme (0 follows Windows, 1 light, 2 dark).
     Theme(u8),
     ThemeMenu,
@@ -184,6 +189,8 @@ impl Act {
             Act::PlayAll => 14,
             Act::ShuffleAll => 15,
             Act::Settings => 16,
+            Act::SettingsSection(section) => 55 + section as i32,
+            Act::PlaylistsTab => 58,
             Act::BandText => 17,
             Act::Startup => 18,
             Act::MediaKeys => 19,
@@ -540,6 +547,14 @@ pub enum View {
     Lyrics,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    General,
+    Appearance,
+    Account,
+}
+
 /// The choices in Settings, as last read or set.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Flags {
@@ -610,6 +625,8 @@ pub struct Ui {
     /// The scroll bar is held, this far down from its top.
     pub grab: Option<f32>,
     pub view: View,
+    pub section: Section,
+    pub settings_return: Option<(View, f32)>,
     pub lyrics: crate::lyrics::Result,
     pub lyric_offsets: Vec<f32>,
     pub lyric_return: Option<(View, f32)>,
@@ -707,6 +724,8 @@ impl Ui {
             theme_open: false,
             grab: None,
             view: View::Main,
+            section: Section::General,
+            settings_return: None,
             lyrics: Default::default(),
             lyric_offsets: Vec::new(),
             lyric_return: None,
@@ -1230,6 +1249,8 @@ impl Ui {
             Act::SearchBox => (s(self.search_label()), Text, Some(self.search.field.text())),
             Act::ClearSearch => (s("Clear search"), Button, None),
             Act::Settings => (s("Settings"), Button, None),
+            Act::SettingsSection(section) => (s(match section { Section::General=>"General", Section::Appearance=>"Appearance", Section::Account=>"Account" }), Choice(self.section==section), None),
+            Act::PlaylistsTab => (s("Playlists"), Choice(self.view==View::Main), None),
             Act::ThemeMenu => (s("Theme"), Menu(self.theme_open), Some(s(["System", "Light", "Dark", "AMOLED"][self.flags.theme.min(3) as usize]))),
             Act::Theme(i) => {
                 let name = ["System theme", "Light theme", "Dark theme", "AMOLED theme"][i.min(3) as usize];
@@ -1253,17 +1274,17 @@ impl Ui {
             Act::SignOut => (s("Sign out"), Button, None),
             Act::SpotifySetup => (s("Spotify setup"), Button, None),
             Act::ReloadLibrary => (s("Retry library"), Button, None),
-            Act::Recent => (s("Recently Played"), Button, None),
+            Act::Recent => (s("Recently Played"), Choice(self.view==View::Recent), None),
             Act::RefreshRecent => (s("Refresh Recently Played"), Button, None),
             Act::AllowRecent => (s("Allow listening history"), Button, None),
-            Act::Queue => (s("Mini Queue"), Button, None),
+            Act::Queue => (s("Mini Queue"), Choice(self.view==View::Queue), None),
             Act::RefreshQueue => (s("Refresh queue"), Button, None),
             Act::SleepMenu => (s("Sleep timer"), Menu(self.sleep_open), Some(self.sleep_label(Instant::now()).unwrap_or_else(||s("Off")))),
             Act::SleepMinutes(m) => (format!("{} minute{}",m,if m==1{""}else{"s"}),Button,None),
             Act::SleepCancel => (s("Cancel sleep timer"),Button,None),
             Act::SleepEnd => (s("Pause after current song"),Button,None),
             Act::SleepAdjust(up) => (s(if up {"Add a minute"}else{"Subtract a minute"}),Button,None),
-            Act::Options => (s("Player options"),Menu(self.picker.open),None),
+            Act::Options => (s("Player options"),Menu(self.picker.open),Some(self.sleep_label(Instant::now()).unwrap_or_else(||s("Off")))),
             Act::Choice(i) => (self.picker.rows().get(i).map(|r|r.0.clone()).unwrap_or_default(),Button,None),
             Act::SleepCustom => (format!("Start {} minute timer",self.minutes),Button,None),
             Act::QueueRow(i) => {
@@ -1777,15 +1798,15 @@ impl Ui {
             }
         }
         if matches!(self.view, View::Search | View::Recent | View::Queue) && !lib { self.view = View::Main; }
-        if self.view != View::Settings { self.theme_open = false; }
+        if self.view != View::Settings || self.section!=Section::Appearance { self.theme_open = false; }
         let bottom = self.viewport;
         let outer = rect(0.0, 0.0, WIDTH, bottom);
         let clipped = p.clip_round(outer, R_SHEET);
         if glass {
-            p.fill(rect(0.0, 0.0, SPLIT, bottom), 0.0, base.dock, 0.14);
+            if self.view!=View::Settings {p.fill(rect(0.0,0.0,SPLIT,bottom),0.0,base.dock,0.14);}
         } else {
             p.fill(outer, R_SHEET, t.bg, 1.0);
-            p.fill(rect(0.0, 0.0, SPLIT, bottom), 0.0, t.dock, 1.0);
+            if self.view!=View::Settings {p.fill(rect(0.0,0.0,SPLIT,bottom),0.0,t.dock,1.0);}
         }
         let slide = p.begin_motion(outer, self.screen_offset(), self.screen_fade.value());
         match self.view {
@@ -1812,13 +1833,12 @@ impl Ui {
                 // The native player stays on the left; list headers and rows are confined to the right.
                 self.dock(p, t, now);
                 match view {
-                    View::Recent => self.header_recent(p,t),
-                    View::Queue => self.header_queue(p,t),
+                    View::Recent | View::Queue => self.header_main(p,t,"Playlists",true),
                     View::Playlist(i) if !self.sifting => self.header_songs(p, t, i),
                     View::Playlist(_) | View::Search => self.header_search(p, t),
                     _ => self.header_main(p, t, "Playlists", true),
                 }
-                let mut top = HEADER;
+                let mut top = if matches!(view, View::Main | View::Recent | View::Queue) { TAB_HEADER } else { HEADER };
                 if matches!(self.status, Status::Failed | Status::Pairing) ||
                     (self.status == Status::Connecting && !self.status_msg.is_empty()) {
                     top += INSET + self.banner(p, t, top);
@@ -1842,10 +1862,6 @@ impl Ui {
                             self.outlined(p, t, b, "Retry", Font::MenuSection, Act::ReloadLibrary);
                             top = strip.bottom + 3.0;
                         }
-                        if self.pinned_count==0{
-                            p.text("Playlists", Font::MenuSection, rect(EDGE, top + 3.0, CONTENT_W, 18.0), t.faint, Align::Left, true);
-                            top+=17.0;
-                        }
                         self.list(p,t,top,list_bottom);
                     }
                 }
@@ -1863,7 +1879,7 @@ impl Ui {
                 let start = self.hits.len();
                 let layer = p.begin_motion(outer, 0.0, opacity);
                 if volume {
-                    self.volume_menu(p, t, 255.0);
+                    self.volume_menu(p, t, 225.0);
                 } else {
                     self.sleep_menu(p, &base);
                 }
@@ -1875,11 +1891,17 @@ impl Ui {
             }
         }
         if self.theme_open { self.theme_menu(p, t); }
-        if self.picker.open && !self.signed_in(){self.picker.close();}
+        if self.picker.open && !self.signed_in() && !self.sleep_active(){self.picker.close();}
         if self.picker.open {
             let layer=p.begin_motion(outer,0.0,self.picker_fade.value());
             self.player_options(p,&base);
             p.end_motion(layer);
+        }
+        if self.view==View::Settings && self.section==Section::General && !self.theme_open &&
+            (self.hover==Some(Act::LyricsEnabled) || self.keyboard && self.focus==Some(Act::LyricsEnabled)) {
+            let r=rect(SETTINGS_LEFT+16.0,216.0,WIDTH-SETTINGS_LEFT-37.0,46.0);
+            popover(p,&base,r);
+            p.text("Sends song title, artist, album and length to lrclib.net.",Font::MenuSmall,rect(r.left+11.0,r.top+6.0,r.right-r.left-22.0,34.0),base.text,Align::Left,false);
         }
         self.focus_ring(p, t);
         if let Some(msg) = self.toast.clone() {
@@ -1929,48 +1951,43 @@ impl Ui {
     // ---- Headers --------------------------------------------------------------------------------
 
     fn header_main(&mut self, p: &Paint, t: &Theme, title: &str, status: bool) {
-        let gear = rect(WIDTH - 55.0, 11.0, 44.0, 44.0);
+        let gear=rect(WIDTH-53.0,17.0,36.0,36.0);
         if self.library() {
-            let history = rect(gear.left - 40.0, 11.0, 40.0, 44.0);
-            let queue=rect(history.left-40.0,11.0,40.0,44.0);
-            let r = rect(EDGE, 11.0, queue.left - EDGE - 4.0, 44.0);
-            self.button(p,t,queue,Act::Queue,true);
-            let x=queue.left+11.0;
-            for dy in [-5.0,0.0,5.0]{
-                p.fill(rect(x,33.0+dy-1.0,2.0,2.0),1.0,t.muted,1.0);
-                p.polyline(&[(x+5.0,33.0+dy),(x+18.0,33.0+dy)],t.muted,1.7);
+            let r=rect(ROW_LEFT,17.0,gear.left-ROW_LEFT-8.0,36.0);
+            p.fill(r,11.0,selection(t),1.0);
+            self.button(p,t,r,Act::Search,true);
+            p.menu_icon(Icon::Search,r.left+19.0,35.0,15.0,t.muted);
+            p.text("Search library",Font::MenuSearch,rect(r.left+36.0,r.top,r.right-r.left-40.0,36.0),t.muted,Align::Left,true);
+            for (act,label,x,w,selected) in [
+                (Act::PlaylistsTab,"Playlists",ROW_LEFT+4.0,67.0,self.view==View::Main),
+                (Act::Queue,"Queue",ROW_LEFT+71.0,54.0,self.view==View::Queue),
+                (Act::Recent,"Recent",ROW_LEFT+125.0,61.0,self.view==View::Recent),
+            ] {
+                let tab=rect(x,61.0,w,27.0);
+                self.add(tab,act);
+                let ink=if selected || self.hot(act) {t.text} else {t.muted};
+                p.text(label,Font::MenuSection,rect(x+4.0,61.0,w-8.0,24.0),ink,Align::Left,true);
+                if selected {
+                    let width=p.g.measure(label,Font::MenuSection,w).0.ceil();
+                    p.fill(rect(x+4.0,87.0,width,1.5),0.75,t.text,1.0);
+                }
             }
-            self.button(p,t,history,Act::Recent,true);
-            p.menu_icon(Icon::History,history.left+20.0,33.0,ICON,t.muted);
-            self.button(p, t, r, Act::Search, true);
-            let ink = if t.dark { Rgb(0x817F7B) } else { t.faint };
-            p.text("Search library…", Font::MenuSearch, r, ink, Align::Left, true);
+            if matches!(self.view,View::Queue|View::Recent) {
+                let refresh=rect(WIDTH-53.0,58.0,36.0,32.0);
+                let act=if self.view==View::Queue {Act::RefreshQueue}else{Act::RefreshRecent};
+                self.button(p,t,refresh,act,true);
+                p.menu_icon(Icon::Repeat,refresh.left+18.0,74.0,16.0,t.muted);
+            }
         } else {
-            p.text(title, Font::MenuHeading, rect(EDGE, 11.0, gear.left - EDGE - 8.0, 44.0), t.text, Align::Left, true);
+            p.text(title,Font::MenuHeading,rect(EDGE,11.0,gear.left-EDGE-8.0,44.0),t.text,Align::Left,true);
         }
-        self.button(p, t, gear, Act::Settings, true);
-        p.menu_icon(Icon::Sliders, gear.left + 22.0, 33.0, 18.0, if self.hot(Act::Settings) { t.text } else { t.muted });
-        if status && !matches!(self.status, Status::Ready | Status::Failed) && self.status_msg.is_empty() {
-            // Place the status in the header's lower margin, not over the search input.
-            let word = if self.status == Status::Pairing { "Pair Soloist" } else { "Connecting" };
-            p.text(word, Font::MenuLabel, rect(EDGE, 53.0, CONTENT_W, 12.0), t.muted, Align::Right, true);
+        p.fill(gear,11.0,selection(t),1.0);
+        self.button(p,t,gear,Act::Settings,true);
+        p.menu_icon(Icon::Sliders,gear.left+18.0,35.0,18.0,if self.hot(Act::Settings){t.text}else{t.muted});
+        if status && self.view==View::Main && !matches!(self.status, Status::Ready | Status::Failed) && self.status_msg.is_empty() {
+            let word=if self.status==Status::Pairing {"Pair Soloist"}else{"Connecting"};
+            p.text(word,Font::MenuLabel,rect(ROW_LEFT+190.0,65.0,ROW_WIDTH-194.0,20.0),t.muted,Align::Right,true);
         }
-    }
-
-    fn header_queue(&mut self,p:&Paint,t:&Theme){
-        self.back_button(p,t);
-        let refresh=rect(WIDTH-55.0,11.0,44.0,44.0);
-        p.text("Up next",Font::MenuHeading,rect(SEARCH_X,11.0,refresh.left-SEARCH_X,44.0),t.text,Align::Left,true);
-        self.button(p,t,refresh,Act::RefreshQueue,true);
-        p.menu_icon(Icon::Repeat,refresh.left+22.0,33.0,ICON,t.muted);
-    }
-
-    fn header_recent(&mut self,p:&Paint,t:&Theme){
-        self.back_button(p,t);
-        let refresh=rect(WIDTH-55.0,11.0,44.0,44.0);
-        p.text("Recently Played",Font::MenuHeading,rect(SEARCH_X,11.0,refresh.left-SEARCH_X,44.0),t.text,Align::Left,true);
-        self.button(p,t,refresh,Act::RefreshRecent,true);
-        p.menu_icon(Icon::Repeat,refresh.left+22.0,33.0,ICON,t.muted);
     }
 
     fn back_button(&mut self, p: &Paint, t: &Theme) {
@@ -2557,82 +2574,84 @@ impl Ui {
         let live = self.now.active && self.library();
         let dur = self.now.dur_ms;
         let off = |c: Rgb| if live { c } else { c.mix(t.dock, 0.55) };
-        let cover = rect(35.0, 17.0, COVER, COVER);
-        let img = self.now.img.clone();
-        match self.image(p, &img, COVER).filter(|_| live) {
-            Some(b) => p.image(&b, cover, 16.0),
-            None => {
-                p.fill(cover, 16.0, t.track, t.solid);
-                p.menu_icon(Icon::Note, 127.0, 109.0, 48.0, t.faint);
+        let cover = rect(PLAYER_LEFT,17.0,COVER,COVER);
+        let img=self.now.img.clone();
+        match self.image(p,&img,COVER).filter(|_|live) {
+            Some(b)=>p.image(&b,cover,16.0),
+            None=>{
+                p.fill(cover,16.0,t.track,t.solid);
+                p.menu_icon(Icon::Note,PLAYER_LEFT+COVER/2.0,115.0,48.0,t.faint);
             }
         }
-        if self.signed_in() {
-            let options=rect(220.0,17.0,33.0,35.0);
+        // Keep the optional actions one click away without squeezing the title.
+        // A small opaque capsule retains contrast even on very bright artwork.
+        let lyrics=self.flags.lyrics && self.library();
+        let plus=live && self.add_to().is_some();
+        if lyrics || plus {
+            let w=if lyrics && plus {72.0}else{36.0};
+            let capsule=rect(cover.right-w-6.0,cover.bottom-42.0,w,36.0);
+            p.fill(capsule,12.0,popup_background(t),0.96);
+            if lyrics {
+                let r=rect(capsule.left,capsule.top,36.0,36.0);
+                self.button(p,t,r,Act::LyricsView,true);
+                let ink=if self.view==View::Lyrics || self.hot(Act::LyricsView){t.text}else{t.muted};
+                let x=r.left+10.0;
+                for (dy,len) in [(-5.0,16.0),(0.0,11.0),(5.0,16.0)] {
+                    p.polyline(&[(x,r.top+18.0+dy),(x+len,r.top+18.0+dy)],ink,1.7);
+                }
+            }
+            if plus {
+                let r=rect(capsule.right-36.0,capsule.top,36.0,36.0);
+                self.button(p,t,r,Act::AddSong,!self.adding);
+                p.menu_icon(Icon::Plus,r.left+18.0,r.top+18.0,18.0,if self.adding{t.faint}else{t.text});
+            }
+        }
+        let (title,sub)=if live {(self.now.name.as_str(),self.now.artists.as_str())}
+        else if self.status==Status::Ready {("Nothing playing","Pick a playlist")}else{("Nothing playing","")};
+        let options=rect(cover.right-30.0,225.0,30.0,42.0);
+        let has_options=self.signed_in() || self.sleep_active();
+        let speaker=rect(if has_options{options.left-34.0}else{cover.right-34.0},225.0,34.0,42.0);
+        let tw=speaker.left-PLAYER_LEFT-3.0;
+        p.text(title,Font::MenuTitle,rect(PLAYER_LEFT,if sub.is_empty(){225.0}else{224.0},tw,if sub.is_empty(){42.0}else{24.0}),t.text,Align::Left,true);
+        p.text(sub,Font::MenuSmall,rect(PLAYER_LEFT,248.0,tw,17.0),t.muted,Align::Left,true);
+        let vol=match self.drag{Some((Act::Volume,v))=>v,_=>self.volume};
+        if self.vol_open && !self.hot(Act::VolumeMenu){wash(p,t,speaker,false);}
+        self.button(p,t,speaker,Act::VolumeMenu,true);
+        p.menu_icon(if vol<=0.001{Icon::Mute}else{Icon::Volume},speaker.left+17.0,246.0,17.0,if self.vol_open||self.hot(Act::VolumeMenu){t.text}else{t.muted});
+        if has_options {
             self.button(p,t,options,Act::Options,true);
-            for x in [230.0,236.5,243.0] {p.circle(x,34.0,1.65,t.muted,1.0);}
-        }
-        let (title, sub) = if live {
-            (self.now.name.as_str(), self.now.artists.as_str())
-        } else if self.status == Status::Ready {
-            ("Nothing playing", "Pick a playlist")
-        } else { ("Nothing playing", "") };
-        let speaker = rect(201.0, 211.0, 44.0, 44.0);
-        let lyrics = (self.flags.lyrics && self.library()).then(|| rect(165.0, 211.0, 36.0, 44.0));
-        let plus = (live && self.add_to().is_some()).then(|| rect(if lyrics.is_some() { 121.0 } else { 157.0 }, 211.0, 44.0, 44.0));
-        let tw = plus.or(lyrics).unwrap_or(speaker).left - 19.0;
-        p.text(title, Font::MenuTitle, rect(19.0, if sub.is_empty() { 211.0 } else { 213.0 }, tw, if sub.is_empty() { 44.0 } else { 23.0 }), t.text, Align::Left, true);
-        p.text(sub, Font::MenuSmall, rect(19.0, 235.0, tw, 18.0), t.muted, Align::Left, true);
-        if let Some(r) = plus {
-            self.button(p, t, r, Act::AddSong, !self.adding);
-            p.menu_icon(Icon::Plus, r.left + 22.0, 233.0, 18.0, if self.adding { off(t.faint) } else { t.muted });
-        }
-        if let Some(r) = lyrics {
-            self.button(p, t, r, Act::LyricsView, true);
-            let ink = if self.view == View::Lyrics { t.text } else { t.muted };
-            let x = r.left + 10.0;
-            for (dy,len) in [(-5.0,16.0),(0.0,11.0),(5.0,16.0)] {
-                p.polyline(&[(x,233.0+dy),(x+len,233.0+dy)],ink,1.7);
+            for dx in [-6.0,0.0,6.0] {p.circle(options.left+15.0+dx,246.0,1.6,t.muted,1.0);}
+            if self.sleep_active() {
+                p.circle(options.right-5.0,options.top+7.0,3.5,t.text,1.0);
             }
         }
-        let vol = match self.drag { Some((Act::Volume, v)) => v, _ => self.volume };
-        if self.vol_open && !self.hot(Act::VolumeMenu) { wash(p, t, speaker, false); }
-        self.button(p, t, speaker, Act::VolumeMenu, true);
-        p.menu_icon(if vol <= 0.001 { Icon::Mute } else { Icon::Volume }, 223.0, 233.0, 18.0, if self.vol_open || self.hot(Act::VolumeMenu) { t.text } else { t.muted });
-
-        let timed = live && dur > 0.0;
-        let pos = match self.drag { Some((Act::Seek,v)) => v as f64 * dur, _ => self.now.position(now) };
-        let frac = if timed { (pos / dur).clamp(0.0,1.0) as f32 } else { 0.0 };
-        let (elapsed,total) = if timed { (clock(pos),clock(dur)) } else { ("-:--".into(),"-:--".into()) };
-        // The seek line spans the entire padded column. Labels are below it, not alongside it.
-        let y = 282.0;
-        self.seek_bar = (19.0,235.0);
-        self.slider(p,t,self.seek_bar,y,frac,timed && self.hot(Act::Seek));
-        p.text(&elapsed,Font::MenuTiny,rect(19.0,288.0,56.0,17.0),off(t.faint),Align::Left,true);
-        p.text(&total,Font::MenuTiny,rect(179.0,288.0,56.0,17.0),off(t.faint),Align::Right,true);
-        if self.signed_in() || self.sleep_active() {
-            let r=rect(76.0,292.0,102.0,30.0);
-            self.button(p,t,r,Act::SleepMenu,true);
-            let label=self.sleep_label(now).map_or_else(||"Sleep timer".into(),|v|format!("Sleep {v}"));
-            p.text(&label,Font::MenuSmall,r,if self.sleep_active(){t.text}else{t.muted},Align::Center,true);
-        }
-        if timed { self.add(rect(15.0,y-8.0,224.0,18.0),Act::Seek); }
-
-        let cy = self.viewport - 1.0 - 8.0 - PLAY/2.0;
-        let repeat = if self.now.repeat == 2 { Icon::RepeatOne } else { Icon::Repeat };
+        let timed=live && dur>0.0;
+        let pos=match self.drag{Some((Act::Seek,v))=>v as f64*dur,_=>self.now.position(now)};
+        let frac=if timed{(pos/dur).clamp(0.0,1.0) as f32}else{0.0};
+        let (elapsed,total)=if timed{(clock(pos),clock(dur))}else{("-:--".into(),"-:--".into())};
+        let y=280.0;
+        self.seek_bar=(PLAYER_LEFT,cover.right);
+        self.slider(p,t,self.seek_bar,y,frac,timed&&self.hot(Act::Seek));
+        p.text(&elapsed,Font::MenuTiny,rect(PLAYER_LEFT,286.0,56.0,17.0),off(t.faint),Align::Left,true);
+        p.text(&total,Font::MenuTiny,rect(cover.right-56.0,286.0,56.0,17.0),off(t.faint),Align::Right,true);
+        if timed{self.add(rect(PLAYER_LEFT-4.0,y-8.0,COVER+8.0,18.0),Act::Seek);}
+        let cy=self.viewport-42.0;
+        let repeat=if self.now.repeat==2{Icon::RepeatOne}else{Icon::Repeat};
+        let middle=PLAYER_LEFT+COVER/2.0;
         for (a,i,cx,ink) in [
-            (Act::Shuffle,Icon::Shuffle,31.0,if live && self.now.shuffle { t.text } else { off(t.faint) }),
-            (Act::Prev,Icon::Prev,78.5,off(t.text)),
-            (Act::Toggle,if live && !self.now.paused { Icon::Pause } else { Icon::Play },127.0,off(t.text)),
-            (Act::Next,Icon::Next,175.5,off(t.text)),
-            (Act::Repeat,repeat,223.0,if live && self.now.repeat > 0 { t.text } else { off(t.faint) }),
+            (Act::Shuffle,Icon::Shuffle,middle-82.0,if live&&self.now.shuffle{t.text}else{off(t.faint)}),
+            (Act::Prev,Icon::Prev,middle-45.0,off(t.text)),
+            (Act::Toggle,if live&&!self.now.paused{Icon::Pause}else{Icon::Play},middle,off(t.text)),
+            (Act::Next,Icon::Next,middle+45.0,off(t.text)),
+            (Act::Repeat,repeat,middle+82.0,if live&&self.now.repeat>0{t.text}else{off(t.faint)}),
         ] {
-            if a == Act::Toggle {
-                let r = rect(cx-PLAY/2.0,cy-PLAY/2.0,PLAY,PLAY);
-                p.fill(r,PLAY/2.0,if live { self.solid(t,t.bg,a) } else { off(t.text) },1.0);
+            if a==Act::Toggle{
+                let r=rect(cx-PLAY/2.0,cy-PLAY/2.0,PLAY,PLAY);
+                p.fill(r,PLAY/2.0,if live{self.solid(t,t.bg,a)}else{off(t.text)},1.0);
                 p.menu_icon(i,cx,cy,18.0,t.bg);
-                if live { self.add(r,a); }
-            } else {
-                let r = rect(cx-22.0,cy-23.0,44.0,46.0);
+                if live{self.add(r,a);}
+            }else{
+                let r=rect(cx-18.0,cy-23.0,36.0,46.0);
                 self.button(p,t,r,a,live);
                 p.menu_icon(i,cx,cy,17.0,ink);
             }
@@ -2659,8 +2678,14 @@ impl Ui {
             let y=59.0+note_h+40.0*i as f32;
             let enabled=!matches!(action,crate::browse::Action::Disabled);
             let muted=!enabled || matches!(action,crate::browse::Action::Back|crate::browse::Action::Close);
-            self.button(p,t,rect(22.0,y,268.0,39.0),Act::Choice(i),enabled);
-            p.text(&label,Font::MenuBody,rect(31.0,y,248.0,39.0),if muted{t.muted}else{t.text},Align::Left,true);
+            let sleep=matches!(action,crate::browse::Action::Sleep);
+            let act=if sleep {Act::SleepMenu}else{Act::Choice(i)};
+            self.button(p,t,rect(22.0,y,268.0,39.0),act,enabled);
+            p.text(&label,Font::MenuBody,rect(31.0,y,if sleep{160.0}else{248.0},39.0),if muted{t.muted}else{t.text},Align::Left,true);
+            if sleep {
+                let status=self.sleep_label(Instant::now()).unwrap_or_else(||"Off".into());
+                p.text(&status,Font::MenuSmall,rect(191.0,y,88.0,39.0),t.muted,Align::Right,true);
+            }
         }
     }
 
@@ -2702,7 +2727,7 @@ impl Ui {
 
     /// The volume pop-up, above the player's speaker button: mute, the slider and the level.
     fn volume_menu(&mut self, p: &Paint, t: &Theme, dock: f32) {
-        let r = rect(SPLIT - 9.0 - POP_W, dock - 10.0 - POP_H, POP_W, POP_H);
+        let r = rect(13.0, dock - 10.0 - POP_H, POP_W, POP_H);
         self.popover(p, t, r);
         self.pop = Some((r, self.hits.len()));
         let cy = r.top + POP_H / 2.0;
@@ -2812,74 +2837,62 @@ impl Ui {
     // ---- Settings -------------------------------------------------------------------------------
 
     fn settings(&mut self, p: &Paint, t: &Theme, bottom: f32) {
-        let back = rect(9.0,11.0,44.0,44.0);
+        let back=rect(11.0,17.0,31.0,36.0);
         self.button(p,t,back,Act::Back,true);
-        p.menu_icon(Icon::Back,31.0,33.0,18.0,t.muted);
-        p.text("Settings",Font::MenuHeading,rect(57.0,11.0,185.0,44.0),t.text,Align::Left,true);
-        p.text("System",Font::MenuSection,rect(21.0,64.0,212.0,18.0),t.faint,Align::Left,true);
-        for (i,(label,act)) in [("Startup",Act::Startup),("Media keys",Act::MediaKeys),("Shortcuts",Act::Shortcuts),("Spotify setup",Act::SpotifySetup)].into_iter().enumerate() {
-            let y = 84.0 + 40.0*i as f32;
-            let r = rect(9.0,y,236.0,40.0);
+        p.menu_icon(Icon::Back,back.left+15.5,35.0,16.0,t.text);
+        p.text("Settings",Font::MenuHeading,rect(43.0,17.0,130.0,36.0),t.text,Align::Left,true);
+        for (i,(section,label)) in [(Section::General,"General"),(Section::Appearance,"Appearance"),(Section::Account,"Account")].into_iter().enumerate(){
+            let r=rect(17.0,66.0+i as f32*40.0,148.0,36.0);
+            let act=Act::SettingsSection(section);
+            if self.section==section {p.fill(r,11.0,selection(t),1.0);}
             self.button(p,t,r,act,true);
-            p.text(label,Font::MenuBody,rect(21.0,y,180.0,40.0),t.text,Align::Left,true);
-            if matches!(act,Act::Startup | Act::MediaKeys) {
-                switch(p,t,233.0,y+20.0,self.switch_value(act));
-            } else {
-                p.text("›",Font::MenuBody,rect(217.0,y,16.0,40.0),t.faint,Align::Right,true);
-            }
+            p.text(label,Font::MenuBody,rect(r.left+11.0,r.top,r.right-r.left-22.0,36.0),if self.section==section||self.hot(act){t.text}else{t.muted},Align::Left,true);
         }
-        let r = rect(9.0,244.0,236.0,36.0);
-        self.button(p,t,r,Act::LyricsEnabled,true);
-        p.text("Lyrics",Font::MenuBody,rect(21.0,244.0,165.0,36.0),t.text,Align::Left,true);
-        switch(p,t,233.0,262.0,self.switch_value(Act::LyricsEnabled));
-        p.text("Sends song title, artist, album and length to lrclib.net.",Font::MenuLabel,rect(21.0,280.0,212.0,32.0),t.muted,Align::Left,false);
-        let fy = bottom - 53.0;
-        p.text(concat!("Version ",env!("CARGO_PKG_VERSION")),Font::MenuLabel,rect(21.0,fy-15.0,212.0,17.0),t.faint,Align::Left,true);
-        if self.account() {
-            let r = rect(9.0,fy,100.0,44.0);
-            self.button(p,t,r,Act::SignOut,true);
-            p.text("Sign out",Font::MenuSmall,rect(21.0,fy,87.0,44.0),secondary(t),Align::Left,true);
-        }
-        let quit = rect(184.0,fy,61.0,44.0);
+        let fy=bottom-43.0;
+        p.text(concat!("Version ",env!("CARGO_PKG_VERSION")),Font::MenuLabel,rect(28.0,fy-20.0,139.0,18.0),t.faint,Align::Left,true);
+        let quit=rect(17.0,fy-2.0,148.0,32.0);
         self.button(p,t,quit,Act::Quit,true);
-        p.text("Quit",Font::MenuSmallMedium,rect(184.0,fy,49.0,44.0),t.text,Align::Right,true);
+        p.text("Quit",Font::MenuBody,rect(28.0,quit.top,128.0,32.0),t.text,Align::Left,true);
 
-        p.text("Appearance",Font::MenuSection,rect(EDGE,23.0,CONTENT_W,16.0),t.faint,Align::Left,true);
-        let theme = rect(ROW_LEFT,44.0,ROW_WIDTH,44.0);
-        p.fill(theme,12.0,selection(t),1.0);
-        self.button(p,t,theme,Act::ThemeMenu,true);
-        p.text("Theme",Font::MenuMedium,rect(EDGE,44.0,108.0,44.0),t.text,Align::Left,true);
-        let name = ["System","Light","Dark","AMOLED"][self.flags.theme.min(3) as usize];
-        p.text(name,Font::MenuBody,rect(ROW_END-130.0,44.0,108.0,44.0),secondary(t),Align::Right,true);
-        let cx=ROW_END-7.0;
-        p.polyline(&[(cx-3.5,64.25),(cx,67.75),(cx+3.5,64.25)],secondary(t),2.2*14.0/24.0);
-        for (i,(label,act)) in [("Glass",Act::Glass),("Song title",Act::BandText),("Scroll title",Act::BandScroll),("Progress line",Act::BandProgress),("Song covers",Act::SongCovers),("Motion effects",Act::MotionEffects)].into_iter().enumerate() {
-            let y=88.0+44.0*i as f32;
-            let r=rect(ROW_LEFT,y,ROW_WIDTH,44.0);
+        let card=rect(SETTINGS_LEFT,17.0,WIDTH-SETTINGS_LEFT-17.0,bottom-34.0);
+        let card_color=if t.bg.0==0 {Rgb(0x101010)}else{t.dock.mix(t.text,0.035)};
+        p.fill(card,16.0,card_color,if self.sheet.is_some(){0.35}else{1.0});
+        let general=[("Run at startup",Act::Startup),("Media keys",Act::MediaKeys),("Lyrics",Act::LyricsEnabled),("Shortcuts",Act::Shortcuts)];
+        let appearance=[("Theme",Act::ThemeMenu),("Glass",Act::Glass),("Song title",Act::BandText),("Scroll title",Act::BandScroll),("Progress line",Act::BandProgress),("Song covers",Act::SongCovers),("Motion effects",Act::MotionEffects)];
+        let account=[("Spotify setup",Act::SpotifySetup),("Sign out",Act::SignOut)];
+        let rows:&[(&str,Act)]=match self.section {
+            Section::General=>&general,Section::Appearance=>&appearance,Section::Account=>&account,
+        };
+        for (i,&(label,act)) in rows.iter().enumerate(){
+            if act==Act::SignOut && !self.account(){continue}
+            let r=rect(card.left+8.0,card.top+5.0+i as f32*46.0,card.right-card.left-16.0,46.0);
             let disabled=act==Act::Glass && self.flags.theme==3;
-            if !disabled { self.wash(p,t,r,act); }
+            if !disabled{self.wash(p,t,r,act);}
             self.add(r,act);
-            p.text(label,Font::MenuBody,rect(EDGE,y,CONTENT_W-44.0,44.0),if disabled {t.faint} else {t.text},Align::Left,true);
-            switch(p,t,ROW_END,y+22.0,if disabled {0.0} else {self.switch_value(act)});
+            let left=r.left+10.0;
+            let end=r.right-10.0;
+            p.text(label,Font::MenuBody,rect(left,r.top,end-left-116.0,46.0),if disabled{t.faint}else{t.text},Align::Left,true);
+            if act.setting_switch(){
+                switch(p,t,end,r.top+23.0,if disabled{0.0}else{self.switch_value(act)});
+            }else{
+                if act==Act::ThemeMenu{
+                    let name=["System","Light","Dark","AMOLED"][self.flags.theme.min(3) as usize];
+                    p.text(name,Font::MenuBody,rect(end-120.0,r.top,105.0,46.0),secondary(t),Align::Right,true);
+                }
+                p.text("›",Font::MenuBody,rect(end-12.0,r.top,12.0,46.0),t.muted,Align::Right,true);
+            }
         }
     }
 
     fn theme_menu(&mut self,p:&Paint,t:&Theme) {
-        let r=rect(WIDTH-169.0,93.0,160.0,174.0);
-        // CSS shadow: native layered rounded geometry for the same soft falloff.
-        for i in 1..=12 {
-            let d=i as f32*1.4;
-            p.fill(rect(r.left-d,r.top+10.0-d,160.0+2.0*d,174.0+2.0*d),16.0+d,Rgb(0),0.035);
-        }
-        let bg=if t.dark {Rgb(0x2B2826)} else {Rgb(0xFDFCFB)};
-        p.fill(r,16.0,bg,1.0);
-        p.outline(r,16.0,if t.dark {Rgb(0x48433F)} else {t.edge},1.0,1.0);
+        let r=rect(WIDTH-181.0,69.0,160.0,174.0);
+        popover(p,t,r);
         self.pop=Some((r,self.hits.len()));
         for (i,name) in ["System","Light","Dark","AMOLED"].into_iter().enumerate() {
             let row=rect(r.left+7.0,r.top+7.0+i as f32*40.0,146.0,40.0);
             let act=Act::Theme(i as u8);
             if self.flags.theme==i as u8 {
-                p.fill(row,10.0,if t.dark {Rgb(0x3A3633)} else {t.track},1.0);
+                p.fill(row,10.0,selection(t),1.0);
                 p.text("✓",Font::MenuBody,rect(row.right-30.0,row.top,20.0,40.0),t.text,Align::Right,true);
             }
             self.button(p,t,row,act,true);

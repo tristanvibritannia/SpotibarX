@@ -50,7 +50,7 @@ unsafe fn show_step(h:HWND) {
     ];
     for (page,ids) in groups {
         for id in *ids {
-            if let Ok(control)=GetDlgItem(h,*id) {
+            if let Ok(control)=GetDlgItem(Some(h),*id) {
                 let _=ShowWindow(control,if *page==step{SW_SHOW}else{SW_HIDE});
             }
         }
@@ -63,7 +63,7 @@ unsafe fn show_step(h:HWND) {
     };
     let _=SetDlgItemTextW(h,220,&HSTRING::from(title));
     let _=SetDlgItemTextW(h,1,if step==Step::WebApi{w!("Connect Spotify")}else{w!("Continue")});
-    if let Ok(back)=GetDlgItem(h,213){let _=ShowWindow(back,if step==Step::Welcome{SW_HIDE}else{SW_SHOW});}
+    if let Ok(back)=GetDlgItem(Some(h),213){let _=ShowWindow(back,if step==Step::Welcome{SW_HIDE}else{SW_SHOW});}
     notice(h,&note);
 }
 unsafe fn change_step(h:HWND,step:Step,note:&str) {

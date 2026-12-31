@@ -2933,6 +2933,20 @@ pub fn clock(ms: f64) -> String {
 mod sleep_tests {
     use super::*;
     #[test]
+    fn current_art_upgrades_once_at_double_scale() {
+        let mut ui = Ui::new(0.5, Flags::default(), false);
+        let url = "https://i.scdn.co/image/test";
+        ui.request_cover_priority(url, 40, true);
+        ui.now.img = url.to_owned();
+        ui.request_cover(url, 368);
+        ui.request_cover(url, 368);
+        assert_eq!(ui.want.len(), 2);
+        assert_eq!(ui.want[1].1, 368);
+        ui.request_cover("https://i.scdn.co/image/row", 368);
+        assert_eq!(ui.want[2].1, 256);
+    }
+
+    #[test]
     fn popup_palette_and_motion() {
         assert_eq!(popup_background(&Theme::amoled().menu()).0, 0);
         assert_ne!(popup_background(&Theme::new(true).menu()).0, 0);

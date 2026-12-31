@@ -3,7 +3,7 @@
 use crate::{js, json::{self, Value}, text};
 use std::{fs, io::Read, path::Path, time::{SystemTime, UNIX_EPOCH}};
 
-pub const FRESH_FOR: u64 = 300;
+pub const FRESH_FOR: u64 = 900;
 const MAX_AGE: u64 = 7 * 24 * 60 * 60;
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -81,7 +81,7 @@ fn valid_id(id: &str) -> bool {
 
 // Reconstruct only the fields SpotibarX actually uses, even when reading an edited disk file.
 // Do not store raw Spotify responses, authorization headers or unrelated account data.
-fn normalized_rows(rows: &[Value]) -> Option<String> {
+pub(crate) fn normalized_rows(rows: &[Value]) -> Option<String> {
     if rows.len() > ROW_LIMIT { return None; }
     let mut out = String::from("[");
     for (i, row) in rows.iter().enumerate() {

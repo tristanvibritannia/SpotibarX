@@ -81,9 +81,7 @@ pub fn http(host:&str,path:&str,method:&str,token:&str,body:&str)->Option<(u32,V
             if WinHttpQueryHeaders(req.h.0,65535,wide("Retry-After").as_ptr(),header.as_mut_ptr().cast(),&mut len,null_mut())!=0 {
                 let count=(len as usize/2).min(header.len());
                 let value=String::from_utf16_lossy(&header[..count]);
-                if let Ok(seconds)=value.trim_matches('\0').trim().parse::<u32>() {
-                    retry=u64::from(seconds.max(1));
-                }
+                retry=lyrics_retry_after(&value);
             }
         }
         loop{

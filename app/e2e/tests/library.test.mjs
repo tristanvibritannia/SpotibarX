@@ -180,7 +180,8 @@ test('an older snapshot stays available when Spotify refuses a refresh', async (
   let app = await t.start({ signedIn: true });
   await app.waitFor('Playlist 1, 5 songs');
   const cache = JSON.parse(readFileSync(LIBRARY_CACHE, 'utf8'));
-  cache.fetched -= 600;
+  // Move beyond the 15-minute fresh window so this test actually exercises the 429.
+  cache.fetched -= 1200;
   writeFileSync(LIBRARY_CACHE, JSON.stringify(cache));
   t.fake.fail('GET', '/v1/me/playlists', 429, quota(7200));
   const count = t.fake.find('GET', '/v1/me/playlists').length;
@@ -203,6 +204,14 @@ test('saved playlist and liked song rows survive restart and API errors', async 
   const saved = JSON.parse(readFileSync(LIBRARY_ROWS_CACHE, 'utf8'));
   assert.ok(saved.entries.some(r => r.id === 'pl0000' && r.complete));
   assert.ok(saved.entries.some(r => r.id === 'liked' && r.complete));
+  const prior = t.fake.find('GET', '/v1/playlists/pl0000/items').length;
+  app = await t.restart();
+  await app.press('Playlist 1, 5 songs');
+  await app.waitFor('Song 1.1 by Artist 1');
+  assert.equal(t.fake.find('GET', '/v1/playlists/pl0000/items').length, prior, 'fresh rows require no request');
+  // Force the stale fallback path as well as the fresh read above.
+  for (const row of saved.entries) row.fetched -= 1200;
+  writeFileSync(LIBRARY_ROWS_CACHE, JSON.stringify(saved));
   t.fake.fail('GET', '/v1/playlists/pl0000/items', 503, { times: 20 });
   t.fake.fail('GET', '/v1/me/tracks', 503, { times: 20 });
   app = await t.restart();

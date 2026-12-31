@@ -170,18 +170,47 @@ fn configure(out:&Out)->bool{
 // Small, on-demand request lanes. A slow search or playlist read must not block playback
 // or confirming an authorized add. Only the engine owns refresh credentials and disk state.
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Work { Search, Tracks, AuthorizedAdd, TrackDetails, Recent, Queue }
+enum Work { Search, Tracks, AuthorizedAdd, TrackDetails, Recent, Queue, Browse }
 impl Work {
     fn limit(self)->usize{if self==Self::Search{2}else{1}}
+
+    fn key(self,m:&Value)->Option<(String,u64)> {
+        match self {
+            Self::Browse if matches!(text(m,"kind").as_str(),"artist"|"album") =>
+                Some((format!("{}:{}:{}",text(m,"kind"),text(m,"id"),num(m,"offset")),86400)),
+            Self::Search=>Some((format!("search:{}",text(m,"q").trim().to_lowercase()),900)),
+            Self::TrackDetails=>Some((format!("art:{}",text(m,"uri")),86400)),
+            _=>None,
+        }
+    }
+    fn cached(self,api:&Api,m:&Value,stale:bool)->Option<String>{
+        let (key,ttl)=self.key(m)?;
+        let raw=api.cached_metadata(&key,if stale {604800} else {ttl})?;
+        let v=json::parse(&raw)?;
+        match self {
+            Self::Search=>{
+                let Value::Array(rows)=v.get("items")? else{return None};
+                if rows.len()>10{return None}
+                let items=crate::library_cache::normalized_rows(rows)?;
+                Some(format!(r#"{{"t":"found","n":{},"items":{items}}}"#,num(m,"n")))
+            }
+            Self::Browse=>Some(self.response(api,m,Ok(raw))),
+            Self::TrackDetails if text(&v,"uri")==text(m,"uri") && text(&v,"t")=="trackCover" => Some(raw),
+            _=>None,
+        }
+    }
     fn run(self,api:&mut Api,m:&Value)->Result<String,u32>{
-        match self{Self::Queue=>api.queue(m),Self::Recent=>api.recently_played(),Self::Search=>api.search(m),Self::Tracks=>api.tracks(&text(m,"id")),Self::AuthorizedAdd=>api.add(m),Self::TrackDetails=>{
-            let uri=text(m,"uri");
-            api.track_details(&uri).map(|(url,from,album)|format!(r#"{{"t":"trackCover","uri":{},"img":{},"from":{},"album_name":{}}}"#,js(&uri),js(&url),js(&from),js(&album)))
-        }}
+        match self{Self::Queue=>api.queue(m),Self::Recent=>api.recently_played(),Self::Search=>api.search(m),Self::Tracks=>api.tracks(&text(m,"id")),Self::AuthorizedAdd=>api.add(m),Self::TrackDetails=>api.track_details(&text(m,"uri")),Self::Browse=>api.browse(m)}
     }
     fn response(self,api:&Api,m:&Value,r:Result<String,u32>)->String{
+        if self==Self::Browse {
+            // Nested payload keeps cache data separate from engine event names and request IDs.
+            let payload=r.unwrap_or_else(|e|format!(r#"{{"error":{}}}"#,js(&api.browse_error(m,e))));
+            return format!(r#"{{"t":"browse","n":{},"data":{payload}}}"#,num(m,"n"))
+        }
         r.unwrap_or_else(|e|match self{
-            Self::Search=>format!(r#"{{"t":"found","n":{},"msg":{}}}"#,num(m,"n"),js(if e==429{"Spotify is limiting searches just now. Try again in a while."}else{"Couldn’t search. Press Enter to try again."})),
+            Self::Browse=>unreachable!(),
+            Self::Search=>format!(r#"{{"t":"found","n":{},"msg":{}}}"#,num(m,"n"),js(&if e==429 {format!("Spotify is limiting searches. {}",api.wait_message("/v1/search"))}else{"Couldn’t search. Press Enter to try again.".into()})),
             Self::Tracks=>api.cached_tracks(&text(m,"id"),e).unwrap_or_else(||format!(r#"{{"t":"tracks","id":{},"items":[],"readable":false,"ask":false{} }}"#,js(&text(m,"id")),if e==403{String::new()}else{format!(r#","msg":{}"#,js(&api.tracks_error(&text(m,"id"),e)))})),
             Self::Queue=>format!(r#"{{"t":"queue","n":{},"status":{e},"msg":{}}}"#,num(m,"n"),js(&api.queue_error(e))),
             Self::Recent=>api.cached_tracks(crate::spotify::RECENT_ID,e).unwrap_or_else(||{
@@ -189,19 +218,20 @@ impl Work {
                 format!(r#"{{"t":"recent","readable":false,"ask":{},"msg":{}}}"#,e==403,js(&msg))
             }),
             Self::AuthorizedAdd=>format!(r#"{{"t":"added","ok":false,"msg":{}}}"#,js(if yes(m,"remove"){"Could not remove song."}else{"Could not add song."})),
-            Self::TrackDetails=>format!(r#"{{"t":"trackCover","uri":{},"img":"","from":""}}"#,js(&text(m,"uri"))),
+            Self::TrackDetails=>format!(r#"{{"t":"trackCover","uri":{},"img":"","from":"","error":{}}}"#,js(&text(m,"uri")),js(&api.browse_error(m,e))),
         })
     }
 }
 enum Input { User(String), Done(Work,Value,u64,u64,Result<String,u32>), Stop }
 struct Background{
-    tx:SyncSender<Input>,out:Out,epoch:Arc<std::sync::Mutex<u64>>,active:[usize;6],pending:VecDeque<(Work,Value)>,
+    tx:SyncSender<Input>,out:Out,epoch:Arc<std::sync::Mutex<u64>>,active:[usize;7], searches:Vec<String>,pending:VecDeque<(Work,Value)>,
 }
 impl Background{
-    fn new(tx:SyncSender<Input>,out:Out)->Self{Self{tx,out,epoch:Arc::new(std::sync::Mutex::new(0)),active:[0;6],pending:VecDeque::new()}}
+    fn new(tx:SyncSender<Input>,out:Out)->Self{Self{tx,out,epoch:Arc::new(std::sync::Mutex::new(0)),active:[0;7],searches:Vec::new(),pending:VecDeque::new()}}
     fn reset(&mut self){
         if let Ok(mut n)=self.epoch.lock(){*n=n.wrapping_add(1);}
         self.pending.clear();
+        self.searches.clear();
     }
     fn queue(&mut self,api:&mut Api,kind:Work,m:Value){
         if matches!(kind,Work::Search|Work::TrackDetails|Work::Queue){self.pending.retain(|(k,_)|*k!=kind);}
@@ -210,11 +240,17 @@ impl Background{
         self.pump(api);
     }
     fn pump(&mut self,api:&mut Api){
-        while let Some(i)=self.pending.iter().position(|(k,_)|self.active[*k as usize]<k.limit()){
+        while let Some(i)=self.pending.iter().position(|(k,m)|self.active[*k as usize]<k.limit() &&
+            (*k!=Work::Search || !self.searches.contains(&text(m,"q").trim().to_lowercase()))){
             let Some((kind,m))=self.pending.remove(i) else{break};
+            if let Some(hit)=kind.cached(api,&m,false) {self.out.post(hit);continue}
+            if kind==Work::Tracks {
+                if let Some(hit)=api.fresh_tracks(&text(&m,"id")) {self.out.post(hit);continue}
+            }
             let Some(mut session)=api.request_session() else{self.out.post(kind.response(api,&m,Err(401)));continue};
             let Ok(epoch)=self.epoch.lock().map(|g|*g) else{break};
             let (tx,out,guard)=(self.tx.clone(),self.out.clone(),Arc::clone(&self.epoch));
+            if kind==Work::Search {self.searches.push(text(&m,"q").trim().to_lowercase());}
             self.active[kind as usize]+=1;
             let _=thread::spawn(move||{
                 let generation=session.token_generation();
@@ -231,8 +267,21 @@ impl Background{
     fn done(&mut self,api:&mut Api,kind:Work,m:Value,epoch:u64,generation:u64,result:Result<String,u32>){
         self.active[kind as usize]=self.active[kind as usize].saturating_sub(1);
         if self.epoch.lock().is_ok_and(|g|*g==epoch){
+            if kind==Work::Search {self.searches.retain(|q|*q!=text(&m,"q").trim().to_lowercase());}
             let retry=matches!(result,Err(401));
             let result=if retry{api.retry_rejected(generation,|a|kind.run(a,&m))}else{result};
+            if let (Some((key,_)),Ok(data))=(kind.key(&m),&result){api.save_metadata(&key,data);}
+            let result=match result {
+                Err(e @ (0|429|500..=599)) => {
+                    if let Some(hit)=kind.cached(api,&m,true){
+                        self.out.post(hit);
+                        self.pump(api);
+                        return;
+                    }
+                    Err(e)
+                }
+                other=>other,
+            };
             if kind==Work::AuthorizedAdd && result.is_ok(){api.dirty_library();api.invalidate_cached_tracks(&text(&m,"id"));}
             if kind==Work::Recent {
                 if let Ok(response)=&result {api.remember_tracks(crate::spotify::RECENT_ID,response,0);}
@@ -306,6 +355,7 @@ fn run(out:Out,rx:Receiver<Input>,tx:SyncSender<Input>,mut force:bool){
                     if !connect{out.status("signedOut","");out.post(r#"{"t":"setupComplete"}"#.into());}
                 }
             },
+            "browse"=>background.queue(&mut api,Work::Browse,m),
             "trackCover"=>background.queue(&mut api,Work::TrackDetails,m),
             "authUrl"=>if let Some(url)=api.authorize(&text(&m,"client")){out.post(format!(r#"{{"t":"authUrl","url":{}}}"#,js(&url)))},
             "code"=>{
@@ -337,7 +387,11 @@ fn run(out:Out,rx:Receiver<Input>,tx:SyncSender<Input>,mut force:bool){
             "playlists"=>out.post(api.playlists(yes(&m,"force"))),
             "pin"=>out.post(api.pin_change(&m).unwrap_or_else(||r#"{"t":"pins","ok":false,"msg":"Couldn’t save favourites. Try again."}"#.into())),
             "tracks" if text(&m,"id")!="liked"=>background.queue(&mut api,Work::Tracks,m),
-            "tracks"=>{let id=text(&m,"id");let offset=num(&m,"offset");let result=api.liked_page(offset);
+            "tracks"=>{let id=text(&m,"id");let offset=num(&m,"offset");
+                if offset==0 {
+                    if let Some(hit)=api.fresh_tracks(&id){out.post(hit);continue}
+                }
+                let result=api.liked_page(offset);
                 if let Ok(response)=&result {api.remember_tracks(&id,response,offset as usize);}
                 out.post(result.unwrap_or_else(|e|{
                     if offset==0 {
@@ -360,6 +414,7 @@ fn run(out:Out,rx:Receiver<Input>,tx:SyncSender<Input>,mut force:bool){
                     Ok(s)=>out.post(s),
                     Err(403)=>if let Some(url)=api.more(m){out.post(format!(r#"{{"t":"authUrl","url":{},"more":{}}}"#,js(&url),js(&kind)))}
                         else{out.error("Could not start Spotify authorization. Try again.");out.post(r#"{"t":"added","ok":false}"#.into());},
+                    Err(429)=>out.post(format!(r#"{{"t":"added","ok":false,"msg":{}}}"#,js(&api.wait_message("/v1/playlists/items")))),
                     _=>out.post(format!(r#"{{"t":"added","ok":false,"msg":{}}}"#,js(if remove{"Couldn’t remove that song. Try again."}else{"Couldn’t add that song. Try again."}))),
                 }
             }
@@ -398,7 +453,7 @@ fn run(out:Out,rx:Receiver<Input>,tx:SyncSender<Input>,mut force:bool){
                         Ok(())=>true,
                         Err(429) if !retrying=>{
                             if let Some(at)=api.playback_retry_at(){deferred=Some((at,m));}
-                            else{out.error("Couldn’t start playback (HTTP 429).");}
+                            else{out.error(&api.wait_message("/v1/me/player/play"));}
                             false
                         }
                         Err(status)=>{

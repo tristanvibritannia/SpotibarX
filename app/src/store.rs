@@ -112,7 +112,7 @@ pub fn set_u32(name: &str, v: u32) {
     }
 }
 
-fn get_str(name: &str) -> String {
+pub(crate) fn get_str(name: &str) -> String {
     let mut buf = vec![0u16; 2048];
     let mut len = (buf.len() * 2) as u32;
     let ok = unsafe {
@@ -123,7 +123,7 @@ fn get_str(name: &str) -> String {
     if ok { String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]) } else { String::new() }
 }
 
-fn set_str(name: &str, v: &str) {
+pub(crate) fn set_str(name: &str, v: &str) {
     unsafe {
         let mut key = HKEY::default();
         if RegCreateKeyExW(HKEY_CURRENT_USER, &reg_key(), None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None,
@@ -299,7 +299,12 @@ pub fn library_rows_path() -> std::path::PathBuf {
 pub fn pins_path() -> std::path::PathBuf {
     data_dir().join("favourites-v1.json")
 }
+pub fn metadata_dir() -> std::path::PathBuf { data_dir().join("metadata-v1") }
+
 pub fn forget_library_cache() {
+    for slot in 0..64 {
+        let _ = std::fs::remove_file(metadata_dir().join(format!("{slot}.json")));
+    }
     let _ = std::fs::remove_file(library_cache_path());
     let _ = std::fs::remove_file(library_rows_path());
 }

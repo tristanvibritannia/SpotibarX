@@ -298,8 +298,10 @@ test('the playlists are read once, and none while the search is shut', async () 
   await pause(300);
   assert.deepEqual(read(), []);
   await app.press('Search');
-  await until(() => read().length === 3, 'the playlists to be read');
+  await pause(500);
+  assert.deepEqual(read(), [], 'opening an empty search does not fetch playlists');
   await app.type('meadow vu');
+  await until(() => read().length === 3, 'the playlists to be read');
   await app.waitFor('Meadow Vu by Artist 5, in Playlist 5');
   await app.hide();
   await app.press('Search');
@@ -361,10 +363,12 @@ test('a playlist refused for asking too often stops the reading', async () => {
   const app = await start();
   t.fake.fail('GET', '/v1/playlists/pl0000/items', 429, { body: { error: { status: 429, message: 'QUOTA_EXCEEDED' } } });
   await app.press('Search');
+  await app.type('meadow');
   await until(() => read().length === 1, 'the first playlist to be asked for');
   await pause(500);
   await app.press(ID.back);
   await app.press('Search');
+  await app.type('meadow');
   await pause(500);
   assert.deepEqual(read(), ['pl0000'], 'nothing more is asked');
 });
@@ -477,4 +481,48 @@ test('the scroll bar drags and jumps, and lets go', async () => {
   await app.mouse([554, 216]);
   const at = Number(/^Song 1\.(\d+)/.exec((await songs(app))[0])[1]);
   assert.ok(at > 100 && at < 135, `halfway, at song ${at}`);
+});
+
+test('a quota survives Retry and restart while cached searches remain playable', async () => {
+  let app = await open();
+  await app.type('meadow');
+  await app.waitFor('Meadow 1 by Band 2');
+  await app.press(ID.back);
+  t.fake.fail('GET', SEARCH, 429, {
+    headers: { 'Retry-After': '14100' },
+    body: { error: { status: 429, reason: 'QUOTA_EXCEEDED' } },
+  });
+  await app.press('Search');
+  await app.type('harbour');
+  await app.waitStatus(/quota reached/);
+  await app.key(VK.enter);
+  await pause(SETTLED);
+  assert.deepEqual(asked(), ['meadow','harbour']);
+  app = await t.restart();
+  await app.waitFor('Playlist 1, 5 songs');
+  await app.press('Search');
+  await app.type('harbour');
+  await app.waitStatus(/quota reached/);
+  await app.press(ID.back);
+  await app.press('Search');
+  await app.type('meadow');
+  await app.waitFor('Meadow 1 by Band 2');
+  assert.deepEqual(asked(), ['meadow','harbour']);
+});
+
+test('browse a release and reopen its cached tracks without another catalog call', async () => {
+  const app = await open();
+  await app.type('meadow');
+  await app.press('Meadow 1 by Band 2');
+  await app.waitFor('Meadow 1 by Band 2, playing');
+  await app.press('Player options');
+  await app.press('Browse artist');
+  await app.press('Meadow');
+  await app.waitFor('Meadow 2');
+  await app.press('Back');
+  await app.press('Meadow');
+  await app.press('Meadow 2');
+  await until(() => t.fake.playback?.index === 1, 'album track to play');
+  assert.equal(t.fake.find('GET','/v1/artists/band1/albums').length,1);
+  assert.equal(t.fake.find('GET','/v1/albums/al1/tracks').length,1);
 });

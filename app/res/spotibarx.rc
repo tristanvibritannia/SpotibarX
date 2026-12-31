@@ -1,0 +1,38 @@
+// Icon, app manifest and version information (version.rc, which build.rs writes from Cargo.toml).
+// Compiled by build.rs with rc.exe from the Windows SDK.
+1 ICON "spotibarx.ico"
+1 24 "spotibarx.manifest"
+
+#include "version.rc"
+
+#include <windows.h>
+207 DIALOGEX 0,0,320,306
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "SpotibarX - Spotify setup"
+FONT 9, "Segoe UI"
+BEGIN
+ GROUPBOX "Spotify Soloist", -1,8,7,304,116
+ LTEXT "Download and extract the official Windows x64 archive.",-1,18,20,284,12
+ LTEXT "Soloist executable", -1,18,35,180,11
+ PUSHBUTTON "Downloads",204,244,32,58,15
+ EDITTEXT 202,18,49,220,15,ES_AUTOHSCROLL | ES_READONLY
+ PUSHBUTTON "Browse...",206,244,49,58,15
+ LTEXT "Soloist API key", -1,18,72,180,11
+ PUSHBUTTON "Get API key",205,244,69,58,15
+ EDITTEXT 203,18,85,284,15,ES_PASSWORD | ES_AUTOHSCROLL
+ LTEXT "Leave blank only if a key was already saved.", -1,18,104,284,11
+
+ GROUPBOX "Spotify library (Web API)", -1,8,128,304,143
+ LTEXT "Create a Web API app in your Spotify Developer Dashboard.", -1,18,141,284,12
+ LTEXT "Redirect URI", -1,18,156,220,11
+ EDITTEXT 211,18,170,220,15,ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP
+ PUSHBUTTON "Copy",212,244,170,58,15
+ LTEXT "Paste it into your app's Redirect URIs.", -1,18,189,284,12
+ LTEXT "Spotify Web API Client ID", -1,18,201,180,11
+ PUSHBUTTON "Dashboard",209,244,198,58,15
+ EDITTEXT 208,18,215,284,15,ES_AUTOHSCROLL
+ LTEXT "Use the same Spotify Premium account for library and playback.", -1,18,234,284,12
+ AUTOCHECKBOX "Reconnect library (request permissions again)",210,18,249,284,12
+ DEFPUSHBUTTON "Continue", IDOK,187,280,55,17
+ PUSHBUTTON "Cancel", IDCANCEL,247,280,56,17
+END

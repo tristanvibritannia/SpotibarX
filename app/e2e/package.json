@@ -1,0 +1,12 @@
+{
+  "name": "spotibarx-e2e",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end tests: the real SpotibarX debug build against a local fake Spotify.",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.63.0"
+  }
+}

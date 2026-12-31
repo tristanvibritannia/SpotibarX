@@ -52,8 +52,6 @@ Further information regarding our approach to security can be found [here](SECUR
 
 Released under the terms of the [MIT License](LICENSE)
 
-SpotibarX is a rebrand of [MinPlayer](https://github.com/tristanvibritannia/MinPlayer), whose original author (ahizechi) retains all relevant copyright and licensing information.
-
 The Geist typeface is licensed under the [SIL Open Font License](app/assets/Geist-OFL.txt)
 
 Whilst there is no formal connection between myself and Spotify, SpotibarX is intended for use by individuals in accordance with [Spotify's Developer Terms](https://developer.spotify.com/terms). Non-commercial usage is encouraged.

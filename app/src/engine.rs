@@ -170,12 +170,14 @@ fn configure(out:&Out)->bool{
 // Small, on-demand request lanes. A slow search or playlist read must not block playback
 // or confirming an authorized add. Only the engine owns refresh credentials and disk state.
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Work { Search, Tracks, AuthorizedAdd, TrackDetails, Recent, Queue }
+enum Work { Search, Tracks, AuthorizedAdd, TrackDetails, Recent, Queue, Browse }
 impl Work {
     fn limit(self)->usize{if self==Self::Search{2}else{1}}
 
     fn key(self,m:&Value)->Option<(String,u64)> {
         match self {
+            Self::Browse if matches!(text(m,"kind").as_str(),"artist"|"album") =>
+                Some((format!("{}:{}:{}",text(m,"kind"),text(m,"id"),num(m,"offset")),86400)),
             Self::Search=>Some((format!("search:{}",text(m,"q").trim().to_lowercase()),900)),
             Self::TrackDetails=>Some((format!("art:{}",text(m,"uri")),86400)),
             _=>None,
@@ -192,18 +194,22 @@ impl Work {
                 let items=crate::library_cache::normalized_rows(rows)?;
                 Some(format!(r#"{{"t":"found","n":{},"items":{items}}}"#,num(m,"n")))
             }
+            Self::Browse=>Some(self.response(api,m,Ok(raw))),
             Self::TrackDetails if text(&v,"uri")==text(m,"uri") && text(&v,"t")=="trackCover" => Some(raw),
             _=>None,
         }
     }
     fn run(self,api:&mut Api,m:&Value)->Result<String,u32>{
-        match self{Self::Queue=>api.queue(m),Self::Recent=>api.recently_played(),Self::Search=>api.search(m),Self::Tracks=>api.tracks(&text(m,"id")),Self::AuthorizedAdd=>api.add(m),Self::TrackDetails=>{
-            let uri=text(m,"uri");
-            api.track_details(&uri).map(|(url,from,album)|format!(r#"{{"t":"trackCover","uri":{},"img":{},"from":{},"album_name":{}}}"#,js(&uri),js(&url),js(&from),js(&album)))
-        }}
+        match self{Self::Queue=>api.queue(m),Self::Recent=>api.recently_played(),Self::Search=>api.search(m),Self::Tracks=>api.tracks(&text(m,"id")),Self::AuthorizedAdd=>api.add(m),Self::TrackDetails=>api.track_details(&text(m,"uri")),Self::Browse=>api.browse(m)}
     }
     fn response(self,api:&Api,m:&Value,r:Result<String,u32>)->String{
+        if self==Self::Browse {
+            // Nested payload keeps cache data separate from engine event names and request IDs.
+            let payload=r.unwrap_or_else(|e|format!(r#"{{"error":{}}}"#,js(&api.browse_error(m,e))));
+            return format!(r#"{{"t":"browse","n":{},"data":{payload}}}"#,num(m,"n"))
+        }
         r.unwrap_or_else(|e|match self{
+            Self::Browse=>unreachable!(),
             Self::Search=>format!(r#"{{"t":"found","n":{},"msg":{}}}"#,num(m,"n"),js(if e==429{"Spotify is limiting searches just now. Try again in a while."}else{"Couldn’t search. Press Enter to try again."})),
             Self::Tracks=>api.cached_tracks(&text(m,"id"),e).unwrap_or_else(||format!(r#"{{"t":"tracks","id":{},"items":[],"readable":false,"ask":false{} }}"#,js(&text(m,"id")),if e==403{String::new()}else{format!(r#","msg":{}"#,js(&api.tracks_error(&text(m,"id"),e)))})),
             Self::Queue=>format!(r#"{{"t":"queue","n":{},"status":{e},"msg":{}}}"#,num(m,"n"),js(&api.queue_error(e))),
@@ -212,16 +218,16 @@ impl Work {
                 format!(r#"{{"t":"recent","readable":false,"ask":{},"msg":{}}}"#,e==403,js(&msg))
             }),
             Self::AuthorizedAdd=>format!(r#"{{"t":"added","ok":false,"msg":{}}}"#,js(if yes(m,"remove"){"Could not remove song."}else{"Could not add song."})),
-            Self::TrackDetails=>format!(r#"{{"t":"trackCover","uri":{},"img":"","from":""}}"#,js(&text(m,"uri"))),
+            Self::TrackDetails=>format!(r#"{{"t":"trackCover","uri":{},"img":"","from":"","error":{}}}"#,js(&text(m,"uri")),js(&api.browse_error(m,e))),
         })
     }
 }
 enum Input { User(String), Done(Work,Value,u64,u64,Result<String,u32>), Stop }
 struct Background{
-    tx:SyncSender<Input>,out:Out,epoch:Arc<std::sync::Mutex<u64>>,active:[usize;6], searches:Vec<String>,pending:VecDeque<(Work,Value)>,
+    tx:SyncSender<Input>,out:Out,epoch:Arc<std::sync::Mutex<u64>>,active:[usize;7], searches:Vec<String>,pending:VecDeque<(Work,Value)>,
 }
 impl Background{
-    fn new(tx:SyncSender<Input>,out:Out)->Self{Self{tx,out,epoch:Arc::new(std::sync::Mutex::new(0)),active:[0;6],searches:Vec::new(),pending:VecDeque::new()}}
+    fn new(tx:SyncSender<Input>,out:Out)->Self{Self{tx,out,epoch:Arc::new(std::sync::Mutex::new(0)),active:[0;7],searches:Vec::new(),pending:VecDeque::new()}}
     fn reset(&mut self){
         if let Ok(mut n)=self.epoch.lock(){*n=n.wrapping_add(1);}
         self.pending.clear();
@@ -266,7 +272,14 @@ impl Background{
             let result=if retry{api.retry_rejected(generation,|a|kind.run(a,&m))}else{result};
             if let (Some((key,_)),Ok(data))=(kind.key(&m),&result){api.save_metadata(&key,data);}
             let result=match result {
-                Err(e @ (0|429|500..=599)) => kind.cached(api,&m,true).ok_or(e),
+                Err(e @ (0|429|500..=599)) => {
+                    if let Some(hit)=kind.cached(api,&m,true){
+                        self.out.post(hit);
+                        self.pump(api);
+                        return;
+                    }
+                    Err(e)
+                }
                 other=>other,
             };
             if kind==Work::AuthorizedAdd && result.is_ok(){api.dirty_library();api.invalidate_cached_tracks(&text(&m,"id"));}
@@ -342,6 +355,7 @@ fn run(out:Out,rx:Receiver<Input>,tx:SyncSender<Input>,mut force:bool){
                     if !connect{out.status("signedOut","");out.post(r#"{"t":"setupComplete"}"#.into());}
                 }
             },
+            "browse"=>background.queue(&mut api,Work::Browse,m),
             "trackCover"=>background.queue(&mut api,Work::TrackDetails,m),
             "authUrl"=>if let Some(url)=api.authorize(&text(&m,"client")){out.post(format!(r#"{{"t":"authUrl","url":{}}}"#,js(&url)))},
             "code"=>{

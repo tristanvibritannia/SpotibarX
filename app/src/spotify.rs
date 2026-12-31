@@ -93,6 +93,8 @@ fn join_rows(lists: &str, liked: &str) -> String {
     format!("[{liked}{comma}{lists}]")
 }
 
+type DeviceSnapshot = Arc<Mutex<Option<(Instant,Value)>>>;
+
 #[derive(Default)]
 pub struct Api{
     client:String,refresh:String,access:String,until:Option<Instant>,proof:String,state:String,
@@ -102,7 +104,7 @@ pub struct Api{
     transient_token_failure:bool,
     token_generation:u64,
     retry_only:bool,
-    devices: Option<(Instant,Value)>,
+    devices: DeviceSnapshot,
 }
 impl Api{
     fn cache_key(&self) -> Option<String> {
@@ -239,7 +241,7 @@ impl Api{
         if ok && !more {
             // A fresh OAuth sign-in may belong to another account; never show its predecessor's rows.
             self.snapshot = None;
-            self.devices = None;
+            if let Ok(mut cache)=self.devices.lock(){*cache=None;}
             self.user.clear();
             self.product.clear();
             self.profile_verified = false;
@@ -411,7 +413,7 @@ impl Api{
     /// If the access token expires, the engine retries the request with its authoritative session.
     pub fn request_session(&mut self)->Option<Self>{
         if !self.token(){return None}
-        Some(Self{access:self.access.clone(),until:self.until,scope:self.scope.clone(),limits:Arc::clone(&self.limits),token_generation:self.token_generation,..Default::default()})
+        Some(Self{access:self.access.clone(),until:self.until,scope:self.scope.clone(),limits:Arc::clone(&self.limits),devices:Arc::clone(&self.devices),token_generation:self.token_generation,..Default::default()})
     }
     pub fn token_generation(&self)->u64{self.token_generation}
     // A worker has already spent the first attempt. Refresh only if the rejected token is
@@ -455,13 +457,55 @@ impl Api{
         if std::fs::write(&temp,raw).is_ok(){let _=std::fs::rename(&temp,path);}
         let _=std::fs::remove_file(temp);
     }
-    pub fn track_details(&mut self,uri:&str)->Result<(String,String,String),u32>{
+    pub fn track_details(&mut self,uri:&str)->Result<String,u32>{
         let id=uri.strip_prefix("spotify:track:").ok_or(0u32)?;
         if !id_ok(id){return Err(0)}
         let track=self.read(&format!("/v1/tracks/{id}"))?;
         let original=text(get(&track,"linked_from"),"uri");
         let art = crate::covers::player_art(get(get(&track, "album"), "images").array());
-        Ok((art.unwrap_or_default().to_owned(),if track_uri(&original){original}else{String::new()},get(get(&track,"album"),"name").str().filter(|s|crate::lyrics::metadata_ok(s)).unwrap_or("").to_owned()))
+        let album=get(&track,"album");
+        let artist=get(&track,"artists").array().first().unwrap_or(&Value::Null);
+        let title=get(album,"name").str().filter(|s|crate::lyrics::metadata_ok(s)).unwrap_or("");
+        Ok(format!(r#"{{"t":"trackCover","uri":{},"img":{},"from":{},"album_name":{},"album":{},"artist":{},"artist_name":{}}}"#,
+            js(uri),js(art.unwrap_or_default()),js(if track_uri(&original){&original}else{""}),
+            js(title),js(&text(album,"id")),js(&text(artist,"id")),js(&text(artist,"name"))))
+    }
+    pub fn browse(&mut self,m:&Value)->Result<String,u32>{
+        let kind=text(m,"kind");
+        let id=text(m,"id");
+        let offset=num(m,"offset");
+        if offset>10000 {return Err(400)}
+        match kind.as_str() {
+            "connect" => {
+                if !self.has_scope("user-modify-playback-state") {return Err(403)}
+                if !crate::browse::device_id(&id) {return Err(400)}
+                self.call("/v1/me/player","PUT",&format!(r#"{{"device_ids":[{}]}}"#,js(&id)))?;
+                if let Ok(mut cache)=self.devices.lock(){*cache=None;}
+                return Ok(r#"{"items":[]}"#.into())
+            }
+            "devices"=>return Ok(crate::browse::device_rows(&self.devices()?)),
+            _=>{}
+        }
+        if !id_ok(&id) {return Err(400)}
+        let path=match kind.as_str(){
+            "artist"=>format!("/v1/artists/{id}/albums?limit=10&offset={offset}"),
+            "album"=>format!("/v1/albums/{id}/tracks?limit=50&offset={offset}"),
+            _=>return Err(400),
+        };
+        let data=self.read(&path)?;
+        crate::browse::catalog_rows(&data,&kind,offset)
+    }
+    pub fn browse_error(&self,m:&Value,status:u32)->String{
+        let player=matches!(text(m,"kind").as_str(),"devices"|"connect");
+        if status==429 {
+            return self.limited_message(if player{Route::Playback}else{Route::Catalog}).unwrap_or_else(||library_error(status).into())
+        }
+        match status {
+            403 if player=>"Spotify denied access. Check Premium and playback permissions.",
+            403=>"Spotify denied catalog access for this account.",
+            404 if player=>"Device unavailable. Reopen Spotify Connect.",
+            _=>"Could not load this request. Go back and try again.",
+        }.into()
     }
     pub fn playlists(&mut self, force: bool)->String{
         // Never reveal disk-cached private playlists until Spotify has accepted the saved sign-in.
@@ -635,11 +679,13 @@ impl Api{
     }
     pub fn devices(&mut self) -> Result<Value,u32> {
         if !self.has_scope("user-read-playback-state") {return Err(403)}
-        if let Some((at,v))=&self.devices {
-            if at.elapsed() < Duration::from_secs(15) {return Ok(v.clone())}
+        if let Ok(cache)=self.devices.lock() {
+            if let Some((_,v))=cache.as_ref().filter(|(at,_)|at.elapsed()<Duration::from_secs(15)) {
+                return Ok(v.clone());
+            }
         }
         let devices=self.read("/v1/me/player/devices")?;
-        self.devices=Some((Instant::now(),devices.clone()));
+        if let Ok(mut cache)=self.devices.lock(){*cache=Some((Instant::now(),devices.clone()));}
         Ok(devices)
     }
     pub fn play(&mut self,m:&Value,name:&str)->Result<(),u32>{
@@ -649,7 +695,7 @@ impl Api{
         let body=play_body(m);
         let context=text(m,"context");
         let result=self.call(&path,"PUT",&body);
-        if matches!(result,Err(404)) {self.devices=None;}
+        if matches!(result,Err(404)) {if let Ok(mut cache)=self.devices.lock(){*cache=None;}}
         match result{
             // Collection is not a documented Web API context. Some servers accept it, but
             // if rejected, play the saved tracks explicitly on the same verified device.

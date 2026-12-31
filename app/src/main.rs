@@ -6,6 +6,7 @@
 mod access;
 mod auth;
 mod band;
+mod browse;
 mod encoding;
 mod engine;
 mod soloist;
@@ -98,6 +99,7 @@ const T_LYRICS: usize = 13;
 const T_CACHE_REFRESH: usize = 14;
 /// One deadline on the main window, independent of whether the flyout is open.
 const T_SLEEP: usize = 15;
+const T_WHEEL_VOLUME: usize = 16;
 
 /// How long typing pauses before SpotibarX asks Spotify.
 const SEARCH_PAUSE: u32 = 350;
@@ -883,7 +885,12 @@ fn sync_tick(app: &App) {
     }
 }
 
+fn adjust_minutes(ui:&mut Ui,delta:i32){
+    ui.minutes=(i32::from(ui.minutes)+delta).clamp(1,720) as u16;
+}
+
 fn cancel_sleep(app:&mut App){
+    app.ui.sleep_track=None;
     app.ui.sleep_until=None;
     app.ui.sleep_open=false;
     unsafe {let _=KillTimer(Some(app.main),T_SLEEP);}
@@ -901,6 +908,29 @@ fn arm_sleep(app:&mut App,at:Instant)->bool{
     app.ui.sleep_until=Some(at);
     sync_tick(app);
     true
+}
+
+// Re-anchor only on player events, never by polling Spotify.
+fn sync_song_timer(app:&mut App) {
+    let Some(uri)=&app.ui.sleep_track else{return};
+    let n=&app.ui.now;
+    if !n.active || n.uri!=*uri {
+        cancel_sleep(app);
+        if n.active && !n.paused && !engine::try_send(r#"{"t":"pause"}"#.into()) {
+            toast(app,"Could not pause at song end.");
+        }
+        return;
+    }
+    if n.paused || n.dur_ms<=0.0 {
+        unsafe {let _=KillTimer(Some(app.main),T_SLEEP);}
+        app.ui.sleep_until=None;
+        return;
+    }
+    let now=Instant::now();
+    let left=(n.dur_ms-n.position(now)).ceil() as u64;
+    if let Some(at)=now.checked_add(Duration::from_millis(left)){
+        arm_sleep(app,at);
+    }
 }
 
 fn sleep_elapsed(app:&mut App){
@@ -925,6 +955,7 @@ fn sleep_elapsed(app:&mut App){
 /// What's playing changed: the flyout, the widget, the progress timers and the tray tooltip
 /// all follow it.
 fn now_changed(app: &mut App) {
+    sync_song_timer(app);
     know_songs(app);
     lookup_playing_track(app);
     sync_lyrics(app);
@@ -1403,7 +1434,7 @@ fn box_key(app: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool) -> bool {
 /// A character typed in the flyout. Letters go to the search box from anywhere a list shows, opening
 /// it first; Space stays play and pause until the box is in use.
 fn panel_char(app: &mut App, unit: u16) {
-    if app.ui.sleep_open{return}
+    if app.ui.sleep_open || app.ui.picker.open{return}
     let text = unit >= 0x20 && unit != 0x7F;
     if !app.ui.editing() {
         let searches = app.ui.searchable() && !app.ui.vol_open && !app.ui.theme_open;
@@ -1775,6 +1806,20 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 LRESULT(with(|a|a.band.as_ref()
                     .and_then(|b|b.frame_hash(xy & 0xffff,xy >> 16,wh & 0xffff,wh >> 16))
                     .unwrap_or(-1)).unwrap_or(-1))
+            }
+            WM_MOUSEWHEEL => {
+                let delta=((wparam.0>>16) as i16) as f32/120.0;
+                with(|a|{
+                    if !a.ui.signed_in() || GetCapture()==hwnd {return}
+                    let v=(a.ui.volume+0.05*delta).clamp(0.0,1.0);
+                    if a.ui.volume==v {return}
+                    a.ui.volume=v;
+                    if v>0.001 {a.ui.muted_from=None;}
+                    invalidate(a.panel);
+                    // A trailing edge debounce combines a wheel burst into one local socket message.
+                    if SetTimer(Some(a.main),T_WHEEL_VOLUME,120,None)==0 {flush_volume(a);}
+                });
+                LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let p = screen();
@@ -2368,7 +2413,12 @@ fn on_engine(app: &mut App, raw: &str) {
             remember_last(app);
             now_changed(app);
         }
+        "browse" => {
+            app.ui.picker.receive(&v);
+            invalidate(app.panel);
+        }
         "trackCover" => {
+            app.ui.picker.details(&v);
             let url = text(&v, "img");
             if app.ui.now.active && app.ui.now.uri == text(&v,"uri") {
                 app.ui.now.details_pending=false;
@@ -2541,6 +2591,18 @@ fn shortcut(app: &mut App, i: usize) {
         shortcuts::PLAY => media_key(app, VK_MEDIA_PLAY_PAUSE),
         shortcuts::NEXT => media_key(app, VK_MEDIA_NEXT_TRACK),
         shortcuts::PREVIOUS => media_key(app, VK_MEDIA_PREV_TRACK),
+        shortcuts::BACK_10 | shortcuts::FORWARD_10 => {
+            let n=&mut app.ui.now;
+            if !n.active || n.dur_ms<=0.0 {return}
+            let now=Instant::now();
+            let offset=if i==shortcuts::BACK_10 {-10000.0}else{10000.0};
+            let ms=(n.position(now)+offset).clamp(0.0,n.dur_ms).round();
+            if engine::try_send(format!(r#"{{"t":"seek","ms":{ms}}}"#)){
+                n.pos_ms=ms;
+                n.at=now;
+                now_changed(app);
+            }
+        }
         _ => {
             nudge_volume(app, if i == shortcuts::VOLUME_UP { 1.0 } else { -1.0 });
             // Closing the flyout saves the volume, but here it may not be open.
@@ -2571,6 +2633,35 @@ fn open_in_browser(url: &str) {
         return;
     }
     auth::open_browser(url);
+}
+
+fn choose_option(app:&mut App,i:usize){
+    use browse::Action;
+    let Some((_,action))=app.ui.picker.rows().into_iter().nth(i) else{return};
+    let ui=&mut app.ui;
+    match action {
+        Action::Close=>ui.picker.close(),
+        Action::Back=>ui.picker.back(),
+        Action::More=>ui.picker.more(),
+        Action::Copy=>{
+            let copied=browse::song_link(&ui.now.uri).is_some_and(|s|
+                field::copy_checked(app.panel,&s.encode_utf16().collect::<Vec<_>>()));
+            ui.picker.close();
+            toast(app,if copied {"Song link copied"} else {"Could not copy song link."});
+        }
+        Action::Lookup(kind)=>ui.picker.resolve(kind,&ui.now.uri,ui.now.details_pending),
+        Action::Devices=>ui.picker.load("devices","","Spotify Connect",0),
+        Action::Transfer(id)=>ui.picker.load("connect",&id,"Spotify Connect",0),
+        Action::Album(id,name)=>ui.picker.load("album",&id,&name,0),
+        Action::Play(album,id)=>{
+            ui.picker.close();
+            play(app,&format!("spotify:album:{album}"),From::Song(&format!("spotify:track:{id}")));
+        }
+        Action::Disabled=>return,
+    }
+    app.ui.focus=Some(if app.ui.picker.open {Act::Choice(0)}else{Act::Options});
+    app.ui.hover=None;
+    invalidate(app.panel);
 }
 
 fn act(app: &mut App, a: Act) {
@@ -2667,17 +2758,45 @@ fn act(app: &mut App, a: Act) {
                 app.ui.lyric_manual = None;
             }
         }
+        Act::Options if app.ui.signed_in() => {
+            app.ui.sleep_open=false;
+            app.ui.vol_open=false;
+            app.ui.picker.show(n.active && spotify::track_uri(&n.uri));
+            app.ui.focus=Some(Act::Choice(0));
+            app.ui.hover=None;
+            invalidate(app.panel);
+            return;
+        }
+        Act::Choice(i) if app.ui.picker.open && app.ui.signed_in() => {
+            choose_option(app,i);
+            return;
+        }
         Act::VolumeMenu => {
             app.ui.sleep_open=false;
             app.ui.vol_open = !app.ui.vol_open;
         }
-        Act::SleepMenu if app.ui.signed_in() || app.ui.sleep_until.is_some() => {
+        Act::SleepMenu if app.ui.signed_in() || app.ui.sleep_active() => {
             app.ui.vol_open=false;
             app.ui.sleep_open = !app.ui.sleep_open;
             app.ui.focus=Some(if !app.ui.sleep_open{Act::SleepMenu}else if app.ui.signed_in(){Act::SleepMinutes(15)}else{Act::SleepCancel});
             if app.ui.sleep_open{unsafe{let _=KillTimer(Some(app.panel),T_CARET);}}
         }
+        Act::SleepAdjust(up) if app.ui.sleep_open && app.ui.signed_in() => {
+            adjust_minutes(&mut app.ui,if up {1}else{-1});
+        }
+        Act::SleepCustom if app.ui.sleep_open && app.ui.signed_in() => {
+            app.ui.sleep_track=None;
+            arm_sleep(app,Instant::now()+Duration::from_secs(u64::from(app.ui.minutes)*60));
+            app.ui.sleep_open=false;
+            app.ui.focus=Some(Act::SleepMenu);
+        }
+        Act::SleepEnd if app.ui.sleep_open && app.ui.signed_in() && n.active && n.dur_ms>0.0 => {
+            app.ui.sleep_track=Some(n.uri.clone());
+            app.ui.sleep_open=false;
+            app.ui.focus=Some(Act::SleepMenu);
+        }
         Act::SleepMinutes(m) if app.ui.sleep_open && app.ui.signed_in() && panel::SLEEP_MINUTES.contains(&m) => {
+            app.ui.sleep_track=None;
             arm_sleep(app,Instant::now()+Duration::from_secs(u64::from(m)*60));
             app.ui.sleep_open=false;
             app.ui.focus=Some(Act::SleepMenu);
@@ -2953,7 +3072,15 @@ fn save_volume(app: &App) {
     store::set_u32("Volume", (app.ui.volume * 100.0).round() as u32);
 }
 
+fn flush_volume(app:&mut App){
+    if app.ui.signed_in(){
+        set_volume(app,app.ui.volume);
+        save_volume(app);
+    }
+}
+
 fn set_volume(app: &mut App, v: f32) {
+    unsafe {let _=KillTimer(Some(app.main),T_WHEEL_VOLUME);}
     let v = v.clamp(0.0, 1.0);
     app.ui.volume = v;
     if v > 0.001 {
@@ -2970,13 +3097,27 @@ fn set_volume(app: &mut App, v: f32) {
 /// goes back or hides. While the search box has the focus its own keys come first. Held down
 /// (`repeat`), a key moves or scrolls on, but presses nothing again.
 fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool, repeat: bool) {
+    if a.ui.picker.open {
+        match key {
+            VK_ESCAPE=>{a.ui.picker.back();a.ui.focus=Some(if a.ui.picker.open{Act::Choice(0)}else{Act::Options});}
+            VK_TAB=>a.ui.move_focus(shift),
+            VK_LEFT|VK_UP=>a.ui.move_focus(true),
+            VK_RIGHT|VK_DOWN=>a.ui.move_focus(false),
+            VK_RETURN|VK_SPACE if !repeat=>{
+                if let Some(Act::Choice(i))=a.ui.focus {choose_option(a,i);}
+            }
+            _=>{}
+        }
+        invalidate(a.panel);
+        return
+    }
     if a.ui.sleep_open {
         match key {
             VK_ESCAPE => {a.ui.sleep_open=false;a.ui.focus=Some(Act::SleepMenu);}
             VK_TAB => a.ui.move_focus(shift),
             VK_LEFT | VK_UP => a.ui.move_focus(true),
             VK_RIGHT | VK_DOWN => a.ui.move_focus(false),
-            VK_RETURN | VK_SPACE if !repeat => {if let Some(f)=a.ui.focus.filter(|f|matches!(f,Act::SleepMinutes(_)|Act::SleepCancel)){act(a,f);}}
+            VK_RETURN | VK_SPACE if !repeat => {if let Some(f)=a.ui.focus.filter(|f|matches!(f,Act::SleepMinutes(_)|Act::SleepCancel|Act::SleepEnd|Act::SleepCustom|Act::SleepAdjust(_))){act(a,f);}}
             _ => {}
         }
         invalidate(a.panel);
@@ -3041,6 +3182,7 @@ fn panel_key(a: &mut App, key: VIRTUAL_KEY, shift: bool, ctrl: bool, repeat: boo
                     engine::send(format!("{{\"t\":\"seek\",\"ms\":{}}}", ms.round()));
                     a.ui.now.pos_ms = ms;
                     a.ui.now.at = Instant::now();
+                    sync_song_timer(a);
                 }
                 Some(Act::Volume) => nudge_volume(a, sign as f32),
                 Some(_) => {}
@@ -3070,6 +3212,7 @@ fn finish_drag(app: &mut App) {
             engine::send(format!("{{\"t\":\"seek\",\"ms\":{}}}", ms.round()));
             app.ui.now.pos_ms = ms;
             app.ui.now.at = Instant::now();
+            sync_song_timer(app);
         }
         Act::Volume => set_volume(app, v),
         _ => {}
@@ -3081,7 +3224,7 @@ fn finish_drag(app: &mut App) {
 /// Native playlist menu, keeping the stable ID across Windows' modal menu loop.
 fn favourite_menu(hwnd:HWND,pointer:Option<(f32,f32)>,mut pt:POINT)->bool{
     let Some(Some((id,on,dark,anchor,epoch)))=with(|a|{
-        if !a.ui.signed_in() || a.ui.view!=View::Main || a.ui.vol_open || a.ui.sleep_open || a.ui.theme_open || a.ui.drag.is_some() || a.ui.grab.is_some(){return None}
+        if !a.ui.signed_in() || a.ui.view!=View::Main || a.ui.picker.open || a.ui.vol_open || a.ui.sleep_open || a.ui.theme_open || a.ui.drag.is_some() || a.ui.grab.is_some(){return None}
         let action=if let Some((x,y))=pointer{a.ui.hit(x,y)?}else{a.ui.focus?};
         let Act::Playlist(i)=action else{return None};
         let control=a.ui.controls().into_iter().find(|c|c.action==action)?;
@@ -3128,7 +3271,7 @@ fn favourite_menu(hwnd:HWND,pointer:Option<(f32,f32)>,mut pt:POINT)->bool{
 fn song_menu(hwnd: HWND, pointer: Option<(f32, f32)>, mut pt: POINT) {
     if favourite_menu(hwnd,pointer,pt){return}
     let Some(Some((song, choices, dark, anchor, epoch))) = with(|a| {
-        if !a.ui.signed_in() || a.ui.adding || a.ui.vol_open || a.ui.sleep_open || a.ui.theme_open || a.ui.drag.is_some() || a.ui.grab.is_some() { return None; }
+        if !a.ui.signed_in() || a.ui.adding || a.ui.picker.open || a.ui.vol_open || a.ui.sleep_open || a.ui.theme_open || a.ui.drag.is_some() || a.ui.grab.is_some() { return None; }
         let action = if let Some((x,y)) = pointer { a.ui.hit(x,y)? } else { a.ui.focus? };
         let control = a.ui.controls().into_iter().find(|c| c.action == action)?;
         let (song, source) = a.ui.song_menu_target(action)?;
@@ -3336,7 +3479,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 LRESULT(0)
             }
             WM_TIMER => {
-                if wparam.0 == T_SLEEP {
+                if wparam.0 == T_WHEEL_VOLUME {
+                    let _=KillTimer(Some(hwnd),T_WHEEL_VOLUME);
+                    with(flush_volume);
+                } else if wparam.0 == T_SLEEP {
                     let _=KillTimer(Some(hwnd),T_SLEEP);
                     with(sleep_elapsed);
                 } else if wparam.0 == T_SKIP {
@@ -3593,9 +3739,10 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         a.ui.focus = Some(h);
                     }
                     // A click away from the volume pop-up only closes it.
-                    if (a.ui.vol_open || a.ui.sleep_open || a.ui.theme_open) && a.ui.off_volume_menu(x, y) {
+                    if (a.ui.picker.open || a.ui.vol_open || a.ui.sleep_open || a.ui.theme_open) && a.ui.off_volume_menu(x, y) {
                         a.ui.vol_open = false;
                         a.ui.sleep_open = false;
+                        a.ui.picker.close();
                         a.ui.theme_open = false;
                         a.ui.hover = a.ui.hit(x, y);
                         invalidate(hwnd);
@@ -3674,7 +3821,14 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 let s = panel_scale(hwnd);
                 with(|a| {
                     let (x, y) = popup_point(a, pt.x as f32 / s, pt.y as f32 / s);
-                    if a.ui.sleep_open{return}
+                    if a.ui.picker.open{return}
+                    if a.ui.sleep_open{
+                        if matches!(a.ui.hit(x,y),Some(Act::SleepCustom|Act::SleepAdjust(_))) {
+                            adjust_minutes(&mut a.ui,delta.round() as i32);
+                            invalidate(hwnd);
+                        }
+                        return
+                    }
                     if a.ui.in_dock(x, y) {
                         // Over the player: the wheel sets the volume, a step a notch.
                         nudge_volume(a, delta);

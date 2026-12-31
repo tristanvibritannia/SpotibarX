@@ -10,13 +10,15 @@ use crate::{keys, store};
 
 /// What each shortcut does, in the order they are listed. A shortcut's place here is also its
 /// hot key's id.
-pub const NAMES: [&str; 5] = ["Play or pause", "Next", "Previous", "Volume up", "Volume down"];
+pub const NAMES: [&str; 7] = ["Play or pause", "Next", "Previous", "Volume up", "Volume down", "Back 10 seconds", "Forward 10 seconds"];
 pub const PLAY: usize = 0;
 pub const NEXT: usize = 1;
 pub const PREVIOUS: usize = 2;
 pub const VOLUME_UP: usize = 3;
 pub const VOLUME_DOWN: usize = 4;
-const VALUES: [&str; 5] = ["ShortcutPlay", "ShortcutNext", "ShortcutPrevious", "ShortcutVolumeUp", "ShortcutVolumeDown"];
+pub const BACK_10: usize = 5;
+pub const FORWARD_10: usize = 6;
+const VALUES: [&str; 7] = ["ShortcutPlay", "ShortcutNext", "ShortcutPrevious", "ShortcutVolumeUp", "ShortcutVolumeDown", "ShortcutBack10", "ShortcutForward10"];
 
 const NOT_ENOUGH: &str = "Use Ctrl, Alt or Win with another key, or one of F1 to F24 by itself.";
 const F12_TAKEN: &str = "Windows keeps F12 for itself. Add Ctrl, Alt or Win.";

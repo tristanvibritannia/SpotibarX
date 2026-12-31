@@ -131,6 +131,11 @@ pub enum Act {
     SleepMenu,
     SleepMinutes(u16),
     SleepCancel,
+    SleepEnd,
+    SleepAdjust(bool),
+    SleepCustom,
+    Options,
+    Choice(usize),
     QueueRow(usize),
     Quit,
     /// The list's scroll bar: for the pointer only, the keyboard has the rows.
@@ -200,6 +205,11 @@ impl Act {
             Act::RefreshQueue => 46,
             Act::SleepMenu => 47,
             Act::SleepCancel => 48,
+            Act::SleepEnd => 49,
+            Act::SleepAdjust(up) => 50 + i32::from(up),
+            Act::SleepCustom => 52,
+            Act::Options => 53,
+            Act::Choice(i) => 800_000 + i as i32,
             Act::SleepMinutes(m) => 700_000 + i32::from(m),
             Act::QueueRow(i) => 600_000 + i as i32,
             Act::BandProgress => 33,
@@ -588,6 +598,11 @@ pub struct Ui {
     pub vol_open: bool,
     pub sleep_open: bool,
     pub sleep_until: Option<Instant>,
+    pub sleep_track: Option<String>,
+    pub minutes: u16,
+    pub picker: crate::browse::Picker,
+    picker_fade: Tween,
+    picker_serial: u64,
     pub theme_open: bool,
     /// The scroll bar is held, this far down from its top.
     pub grab: Option<f32>,
@@ -681,6 +696,11 @@ impl Ui {
             vol_open: false,
             sleep_open: false,
             sleep_until: None,
+            sleep_track: None,
+            minutes: 20,
+            picker: Default::default(),
+            picker_fade: Tween::default(),
+            picker_serial: 0,
             theme_open: false,
             grab: None,
             view: View::Main,
@@ -749,6 +769,7 @@ impl Ui {
         // The volume pop-up covers the list: only its own controls answer under it.
         let from = match self.pop {
             Some((r, from)) if inside(&r) => from,
+            _ if self.picker.open => return None,
             _ if self.over_bar(x, y) => return Some(Act::ScrollBar),
             _ => 0,
         };
@@ -759,7 +780,7 @@ impl Ui {
     /// while it is open.
     fn reachable(&self) -> &[(D2D_RECT_F, Act)] {
         match self.pop {
-            Some((_, from)) if self.vol_open || self.theme_open || self.sleep_open => &self.hits[from..],
+            Some((_, from)) if self.vol_open || self.theme_open || self.sleep_open || self.picker.open => &self.hits[from..],
             _ => &self.hits,
         }
     }
@@ -1114,7 +1135,7 @@ impl Ui {
     pub fn controls(&self) -> Vec<Control> {
         self.hits.iter()
             .filter(|(_, action)| !self.theme_open || matches!(action, Act::ThemeMenu | Act::Theme(_)))
-            .filter(|h| !(self.vol_open || self.sleep_open) || self.reachable().contains(h))
+            .filter(|h| !(self.vol_open || self.sleep_open || self.picker.open) || self.reachable().contains(h))
             .map(|&(area, action)| {
                 let (name, kind, value) = self.describe(action);
                 let dx = self.screen_offset();
@@ -1221,6 +1242,11 @@ impl Ui {
             Act::SleepMenu => (s("Sleep timer"), Menu(self.sleep_open), Some(self.sleep_label(Instant::now()).unwrap_or_else(||s("Off")))),
             Act::SleepMinutes(m) => (format!("{} minute{}",m,if m==1{""}else{"s"}),Button,None),
             Act::SleepCancel => (s("Cancel sleep timer"),Button,None),
+            Act::SleepEnd => (s("Pause after current song"),Button,None),
+            Act::SleepAdjust(up) => (s(if up {"Add a minute"}else{"Subtract a minute"}),Button,None),
+            Act::Options => (s("Player options"),Menu(self.picker.open),None),
+            Act::Choice(i) => (self.picker.rows().get(i).map(|r|r.0.clone()).unwrap_or_default(),Button,None),
+            Act::SleepCustom => (format!("Start {} minute timer",self.minutes),Button,None),
             Act::QueueRow(i) => {
                 let Some(tr)=self.queue.items.get(i)else{return(s("Queued item"),Text,None)};
                 let name=if tr.artists.is_empty(){format!("Queued: {}",tr.name)}else{format!("Queued: {} by {}",tr.name,tr.artists)};
@@ -1422,6 +1448,8 @@ impl Ui {
     /// Opening a fresh flyout has its own existing window animation, not a stale screen animation.
     pub fn reset_motion(&mut self) {
         self.screen = None;
+        self.picker.close();
+        self.picker_fade=Tween::default();
         self.volume_fade = Tween::default();
         self.sleep_fade = Tween::default();
         self.volume_level = Tween::at(self.volume);
@@ -1471,6 +1499,11 @@ impl Ui {
         }
         let mut moving = self.screen_fade.step(now, 1.0, enabled);
         moving |= self.screen_slide.step(now, 0.0, enabled);
+        if self.picker.open && self.picker_serial!=self.picker.serial {
+            self.picker_serial=self.picker.serial;
+            self.picker_fade=Tween::at(0.25);
+        }
+        moving |= self.picker_fade.step(now,f32::from(u8::from(self.picker.open)),enabled);
         moving |= self.volume_fade.step(now, f32::from(u8::from(self.vol_open)), enabled);
         moving |= self.sleep_fade.step(now, f32::from(u8::from(self.sleep_open)), enabled);
         // Direct manipulation follows the pointer. Ease keyboard, mute and wheel changes.
@@ -1797,7 +1830,7 @@ impl Ui {
             }
         }
         if self.dock_top.is_none() { self.vol_open = false; self.sleep_open = false; }
-        if !self.signed_in() && self.sleep_until.is_none() { self.sleep_open = false; }
+        if !self.signed_in() && !self.sleep_active() { self.sleep_open = false; }
         // Keep a closing popup visible without letting it intercept clicks or keyboard focus.
         if self.dock_top.is_some() {
             for (volume, open, opacity) in [
@@ -1820,6 +1853,12 @@ impl Ui {
             }
         }
         if self.theme_open { self.theme_menu(p, t); }
+        if self.picker.open && !self.signed_in(){self.picker.close();}
+        if self.picker.open {
+            let layer=p.begin_motion(outer,0.0,self.picker_fade.value());
+            self.player_options(p,&base);
+            p.end_motion(layer);
+        }
         self.focus_ring(p, t);
         if let Some(msg) = self.toast.clone() {
             let (w, _) = p.g.measure(&msg, Font::MenuSmall, 1000.0);
@@ -2503,6 +2542,11 @@ impl Ui {
                 p.menu_icon(Icon::Note, 127.0, 109.0, 48.0, t.faint);
             }
         }
+        if self.signed_in() {
+            let options=rect(220.0,17.0,33.0,35.0);
+            self.button(p,t,options,Act::Options,true);
+            for x in [230.0,236.5,243.0] {p.circle(x,34.0,1.65,t.muted,1.0);}
+        }
         let (title, sub) = if live {
             (self.now.name.as_str(), self.now.artists.as_str())
         } else if self.status == Status::Ready {
@@ -2541,11 +2585,11 @@ impl Ui {
         self.slider(p,t,self.seek_bar,y,frac,timed && self.hot(Act::Seek));
         p.text(&elapsed,Font::MenuTiny,rect(19.0,288.0,56.0,17.0),off(t.faint),Align::Left,true);
         p.text(&total,Font::MenuTiny,rect(179.0,288.0,56.0,17.0),off(t.faint),Align::Right,true);
-        if self.signed_in() || self.sleep_until.is_some() {
+        if self.signed_in() || self.sleep_active() {
             let r=rect(76.0,292.0,102.0,30.0);
             self.button(p,t,r,Act::SleepMenu,true);
             let label=self.sleep_label(now).map_or_else(||"Sleep timer".into(),|v|format!("Sleep {v}"));
-            p.text(&label,Font::MenuSmall,r,if self.sleep_until.is_some(){t.text}else{t.muted},Align::Center,true);
+            p.text(&label,Font::MenuSmall,r,if self.sleep_active(){t.text}else{t.muted},Align::Center,true);
         }
         if timed { self.add(rect(15.0,y-8.0,224.0,18.0),Act::Seek); }
 
@@ -2572,26 +2616,63 @@ impl Ui {
     }
 
     pub fn sleep_label(&self, now: Instant) -> Option<String> {
-        self.sleep_until.map(|at| sleep_countdown(at,now))
+        if self.sleep_track.is_some() {Some("at end".into())} else {self.sleep_until.map(|at| sleep_countdown(at,now))}
+    }
+
+    fn player_options(&mut self,p:&Paint,t:&Theme){
+        let rows=self.picker.rows();
+        let note=self.picker.message();
+        let note_h=if note.is_empty(){0.0}else{68.0};
+        let h=52.0+note_h+rows.len() as f32*40.0;
+        let r=rect(13.0,16.0,286.0,h);
+        popover(p,t,r);
+        self.pop=Some((r,self.hits.len()));
+        p.text(self.picker.title(),Font::MenuSection,rect(31.0,26.0,248.0,26.0),t.text,Align::Left,true);
+        if !note.is_empty(){
+            p.text(note,Font::MenuSmall,rect(31.0,56.0,248.0,note_h),t.muted,Align::Left,false);
+        }
+        for (i,(label,action)) in rows.into_iter().enumerate(){
+            let y=59.0+note_h+40.0*i as f32;
+            let enabled=!matches!(action,crate::browse::Action::Disabled);
+            let muted=!enabled || matches!(action,crate::browse::Action::Back|crate::browse::Action::Close);
+            self.button(p,t,rect(22.0,y,268.0,39.0),Act::Choice(i),enabled);
+            p.text(&label,Font::MenuBody,rect(31.0,y,248.0,39.0),if muted{t.muted}else{t.text},Align::Left,true);
+        }
+    }
+
+    pub fn sleep_active(&self) -> bool {
+        self.sleep_until.is_some() || self.sleep_track.is_some()
     }
 
     fn sleep_menu(&mut self,p:&Paint,t:&Theme){
-        let r=rect(13.0,66.0,227.0,222.0);
+        let r=rect(13.0,27.0,227.0,306.0);
         // Opaque even on glass, for contrast over artwork.
         popover(p,t,r);
         self.pop=Some((r,self.hits.len()));
-        p.text("Pause after",Font::MenuSection,rect(25.0,74.0,203.0,24.0),t.text,Align::Left,true);
+        p.text("Pause after",Font::MenuSection,rect(25.0,35.0,203.0,24.0),t.text,Align::Left,true);
         for (i,m) in SLEEP_MINUTES.into_iter().enumerate(){
-            let b=rect(23.0+(i%2) as f32*105.0,104.0+(i/2) as f32*44.0,102.0,42.0);
+            let b=rect(23.0+(i%2) as f32*105.0,63.0+(i/2) as f32*40.0,102.0,38.0);
             self.button(p,t,b,Act::SleepMinutes(m),self.signed_in());
             p.text(&format!("{m} min"),Font::MenuBody,b,if self.signed_in(){t.text}else{t.faint},Align::Center,true);
         }
-        if self.sleep_until.is_some(){
-            let b=rect(23.0,238.0,207.0,42.0);
+        for (a,b,label) in [
+            (Act::SleepAdjust(false),rect(23.0,188.0,42.0,38.0),"−".to_owned()),
+            (Act::SleepCustom,rect(66.0,188.0,121.0,38.0),format!("Start {} min",self.minutes)),
+            (Act::SleepAdjust(true),rect(188.0,188.0,42.0,38.0),"+".to_owned()),
+        ] {
+            self.button(p,t,b,a,self.signed_in());
+            p.text(&label,Font::MenuBody,b,t.text,Align::Center,true);
+        }
+        let b=rect(23.0,232.0,207.0,40.0);
+        let enabled=self.signed_in() && self.now.active && self.now.dur_ms>0.0;
+        self.button(p,t,b,Act::SleepEnd,enabled);
+        p.text("End of this song",Font::MenuBody,b,if enabled {t.text}else{t.faint},Align::Center,true);
+        if self.sleep_active(){
+            let b=rect(23.0,280.0,207.0,42.0);
             self.button(p,t,b,Act::SleepCancel,true);
             p.text("Cancel sleep timer",Font::MenuBody,b,t.text,Align::Center,true);
         }else{
-            p.text("Timer is off",Font::MenuSmall,rect(25.0,238.0,203.0,42.0),t.muted,Align::Center,true);
+            p.text("Timer is off",Font::MenuSmall,rect(25.0,280.0,203.0,42.0),t.muted,Align::Center,true);
         }
     }
 
@@ -2785,18 +2866,19 @@ impl Ui {
     /// The user's own keyboard shortcuts: what each does and its keys, then a line on how to change
     /// them, or on what is wrong.
     fn shortcut_rows(&mut self, p: &Paint, t: &Theme, top: f32) {
-        let mut y = top + INSET;
+        const HEIGHT_PER_KEY: f32 = 36.0;
+        let mut y = top;
         for (i, name) in shortcuts::NAMES.iter().enumerate() {
             let act = Act::Shortcut(i);
-            let row = rect(ROW_LEFT, y, ROW_WIDTH, ROW);
-            let cy = y + ROW / 2.0;
+            let row = rect(ROW_LEFT, y, ROW_WIDTH, HEIGHT_PER_KEY);
+            let cy = y + HEIGHT_PER_KEY / 2.0;
             let waiting = self.shortcuts.waiting(i);
             if waiting && !self.hot(act) {
                 wash(p, t, row, false);
             }
             self.wash(p, t, row, act);
             let w = p.g.measure(name, Font::MenuBody, 200.0).0.ceil();
-            p.text(name, Font::MenuBody, rect(EDGE, y, w + 2.0, ROW), t.text, Align::Left, true);
+            p.text(name, Font::MenuBody, rect(EDGE, y, w + 2.0, HEIGHT_PER_KEY), t.text, Align::Left, true);
             self.add(row, act);
 
             let caps = self.shortcuts.caps(i);
@@ -2805,13 +2887,13 @@ impl Ui {
             if waiting && caps.is_empty() && self.shortcuts.is_set(i) {
                 let clear = Act::ClearShortcut(i);
                 let cw = 8.0 + p.g.measure("Clear", Font::MenuSection, 100.0).0.ceil() + 8.0;
-                let b = rect(ROW_END + 8.0 - cw, cy - CTRL / 2.0, cw, CTRL);
+                let b = rect(ROW_END + 8.0 - cw, cy - 18.0, cw, 36.0);
                 self.button(p, t, b, clear, true);
                 p.text("Clear", Font::MenuSection, b, if self.hot(clear) { t.text } else { t.muted }, Align::Center, true);
                 right = b.left - 4.0;
             }
             let left = EDGE + w + 8.0;
-            let word = |s: &str, right: f32, ink: Rgb| p.text(s, Font::MenuSection, rect(left, y, right - left, ROW), ink, Align::Right, true);
+            let word = |s: &str, right: f32, ink: Rgb| p.text(s, Font::MenuSection, rect(left, y, right - left, HEIGHT_PER_KEY), ink, Align::Right, true);
             if waiting && caps.is_empty() {
                 word("Press keys", right, t.text);
             } else if waiting {
@@ -2823,10 +2905,10 @@ impl Ui {
             } else {
                 key_caps(p, t, &caps, left, right, cy, self.shortcuts.refused(i));
             }
-            y += ROW;
+            y += HEIGHT_PER_KEY;
         }
         let (note, bad) = self.shortcuts.note();
-        p.text(&note, Font::MenuSmall, rect(EDGE, y + 10.0, CONTENT_W, 64.0), if bad { t.bad } else { t.muted }, Align::Left, false);
+        p.text(&note, Font::MenuSmall, rect(EDGE, y + 4.0, CONTENT_W, 56.0), if bad { t.bad } else { t.muted }, Align::Left, false);
     }
 }
 

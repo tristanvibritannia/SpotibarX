@@ -875,6 +875,13 @@ pub fn run(dir: Option<&String>) {
     }));
     results.push(flyout(&g, &dir, "amoled-settings", true, |ui| { ui.view = View::Settings; ui.flags.theme = 3; }));
     results.push(flyout(&g, &dir, "amoled-playing", true, |ui| { ui.now = playing(false); ui.flags.theme = 3; }));
+    for (name,theme) in [("options-light",1),("options-dark",2),("options-amoled",3)] {
+        results.push(flyout(&g,&dir,name,theme!=1,|ui|{
+            ui.now=playing(false);
+            ui.flags.theme=theme;
+            ui.picker.show(true);
+        }));
+    }
     results.push(flyout(&g, &dir, "amoled-volume", true, |ui| {
         ui.now = playing(false);
         ui.flags.theme = 3;

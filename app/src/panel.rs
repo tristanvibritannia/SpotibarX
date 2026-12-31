@@ -2622,7 +2622,7 @@ impl Ui {
             self.button(p,t,options,Act::Options,true);
             for dx in [-6.0,0.0,6.0] {p.circle(options.left+15.0+dx,246.0,1.6,t.muted,1.0);}
             if self.sleep_active() {
-                p.circle(options.right-5.0,options.top+7.0,3.5,t.text,1.0);
+                p.menu_icon(Icon::History,options.right-7.0,options.top+7.0,12.0,t.text);
             }
         }
         let timed=live && dur>0.0;

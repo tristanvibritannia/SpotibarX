@@ -46,10 +46,23 @@ test('keyboard context menu removes all copies of the selected URI only from its
 
 test('a failed playlist removal leaves the song visible and does not change the playlist', async () => {
   const {app,row} = await openPlaylist();
-  t.fake.fail('DELETE',first,429,{headers:{'Retry-After':'60'}});
+  t.fake.fail('DELETE',first,400);
   await menu(row);
   await t.driver.cmd('menu-pick');
   await app.waitStatus('Couldn’t remove that song. Try again.');
   assert.ok(await app.control('Song 1.1 by Artist 1'));
   assert.equal(t.fake.state.lib.tracks.pl0000.length,5);
+});
+
+test('a rate-limited removal shows the wait and blocks repeat DELETE requests', async () => {
+  const {app,row} = await openPlaylist();
+  t.fake.fail('DELETE',first,429,{headers:{'Retry-After':'60'}});
+  for (let attempt=0; attempt<2; attempt++) {
+    await menu(row);
+    await t.driver.cmd('menu-pick');
+    await app.waitStatus(/^Spotify rate limit\. Retry in (?:1m 0s|5\ds)\.$/);
+    assert.ok(await app.control('Song 1.1 by Artist 1'));
+    assert.equal(t.fake.state.lib.tracks.pl0000.length,5);
+  }
+  assert.equal(t.fake.find('DELETE',first).length,1);
 });

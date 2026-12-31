@@ -480,6 +480,7 @@ test('a song Spotify can’t play is explained and noted on this PC until sign-o
   assert.equal(play().index, 1, 'a failure without a skip leaves the current song unchanged');
   await app.press(ID.back);
   await app.press(ID.settings);
+  await app.press('Account');
   await app.press(ID.signOut);
   await until(() => !existsSync(PLAYBACK_LOG), 'the notes to be gone');
 });

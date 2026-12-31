@@ -48,7 +48,7 @@ pub fn song_link(uri:&str)->Option<String>{
 
 #[derive(Clone)]
 pub enum Action {
-    Copy, Lookup(&'static str), Devices, Transfer(String), Album(String,String),
+    Copy, Lookup(&'static str), Devices, Sleep, Transfer(String), Album(String,String),
     Play(String,String), Back, More, Close, Disabled,
 }
 
@@ -77,7 +77,7 @@ impl Picker {
     pub fn close(&mut self) {
         *self=Self{serial:self.serial.wrapping_add(1),..Default::default()};
     }
-    pub fn show(&mut self,track:bool){
+    pub fn show(&mut self,track:bool,signed_in:bool){
         self.close();
         self.open=true;
         self.page.title="Player options".into();
@@ -88,7 +88,8 @@ impl Picker {
                 ("Browse album".into(),Action::Lookup("album")),
             ]);
         }
-        self.page.rows.push(("Spotify Connect".into(),Action::Devices));
+        if signed_in {self.page.rows.push(("Spotify Connect".into(),Action::Devices));}
+        self.page.rows.push(("Sleep timer".into(),Action::Sleep));
     }
     pub fn title(&self)->&str{&self.page.title}
     pub fn message(&self)->&str{&self.page.message}

@@ -185,6 +185,7 @@ test('songs asked for before signing out don’t get in the way of the plus afte
   await until(() => t.fake.find('GET', ITEMS).length, 'the songs to be asked for');
   await app.press(ID.back);
   await app.press(ID.settings);
+  await app.press('Account');
   await app.press(ID.signOut);
   await app.waitFor('Sign in');
   songs();
@@ -214,6 +215,7 @@ test('signing out while a song is being added doesn’t ask to sign in again whe
   await until(() => t.fake.find('POST', ITEMS).length, 'the add to be sent');
   await app.press(ID.back);
   await app.press(ID.settings);
+  await app.press('Account');
   await app.press(ID.signOut);
   await app.waitFor('Sign in');
   answer();

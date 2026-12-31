@@ -24,6 +24,7 @@ const checkTheme = async (app, name) => {
 test('settings are saved, survive a restart, and Startup starts this copy', async () => {
   let app = await t.start();
   await app.press('Settings');
+  await app.press('Appearance');
   assert.equal((await app.names()).some(name => /^Version /.test(name)), false, 'version is not an interactive control');
   assert.equal(await checkTheme(app, 'System theme'), true, 'follows Windows by default');
   const songTitle = await checked(app, 'Song title');
@@ -34,6 +35,7 @@ test('settings are saved, survive a restart, and Startup starts this copy', asyn
   await app.press('Glass');
   await app.press('Song title');
   await app.press('Progress line');
+  await app.press('General');
   await app.press('Media keys');
   await app.press('Startup');
   await saved('Theme', 2);
@@ -45,6 +47,7 @@ test('settings are saved, survive a restart, and Startup starts this copy', asyn
 
   app = await t.restart();
   await app.press('Settings');
+  await app.press('Appearance');
   assert.equal(await checkTheme(app, 'Dark theme'), true);
   assert.equal(await checkTheme(app, 'System theme'), false);
   assert.equal(await checked(app, 'Glass'), true);
@@ -52,6 +55,7 @@ test('settings are saved, survive a restart, and Startup starts this copy', asyn
   assert.equal(await checked(app, 'Progress line'), true);
   await app.press('Progress line');
   await saved('BandProgress', 0);
+  await app.press('General');
   assert.equal(await checked(app, 'Media keys'), true);
   assert.equal(await checked(app, 'Startup'), true);
 
@@ -63,6 +67,7 @@ test('settings are saved, survive a restart, and Startup starts this copy', asyn
 test('Settings exposes Spotify setup instead of the report action', async () => {
   const app = await t.start();
   await app.press('Settings');
+  await app.press('Account');
   assert.equal(await app.control('Copy report'), null);
   const setup = await app.waitFor('Spotify setup');
   assert.equal(setup.role, ROLE.button);
@@ -72,7 +77,9 @@ test('Settings exposes Spotify setup instead of the report action', async () => 
 test('switches keep checked and unchecked MSAA states with animations enabled', async () => {
   const app = await t.start({ env: { SPOTIBARX_ANIMATIONS: '1' } });
   await app.press('Settings');
+  await app.press('Appearance');
   for (const name of ['Glass', 'Song title', 'Scroll title', 'Progress line', 'Song covers', 'Motion effects', 'Startup', 'Media keys']) {
+    await app.press(['Startup','Media keys'].includes(name)?'General':'Appearance');
     const first = await app.waitFor(name);
     assert.equal(first.role, ROLE.check);
     const was = (first.state & STATE_CHECKED) !== 0;
@@ -83,6 +90,7 @@ test('switches keep checked and unchecked MSAA states with animations enabled', 
     await until(async () => (await checked(app, name)) === was, name + ' restored state');
     assert.equal((await app.waitFor(name)).role, ROLE.check);
   }
+  await app.press('Appearance');
   for (const name of ['Dark theme', 'AMOLED theme', 'Light theme', 'System theme']) {
     await chooseTheme(app, name);
     assert.equal(await checkTheme(app, name), true, name + ' selected');
@@ -93,6 +101,7 @@ test('switches keep checked and unchecked MSAA states with animations enabled', 
 test('Progress line is an accessible switch, off by default and persisted', async () => {
   let app = await t.start();
   await app.press('Settings');
+  await app.press('Appearance');
   const initial = await app.waitFor('Progress line');
   assert.equal(initial.role, ROLE.check);
   assert.equal(initial.state & STATE_CHECKED, 0);
@@ -101,6 +110,7 @@ test('Progress line is an accessible switch, off by default and persisted', asyn
   assert.equal(await checked(app, 'Progress line'), true);
   app = await t.restart();
   await app.press('Settings');
+  await app.press('Appearance');
   assert.equal(await checked(app, 'Progress line'), true);
   await app.press('Progress line');
   await saved('BandProgress', 0);
@@ -110,17 +120,20 @@ test('Progress line is an accessible switch, off by default and persisted', asyn
 test('AMOLED theme is an accessible choice and survives restart', async () => {
   let app = await t.start();
   await app.press('Settings');
+  await app.press('Appearance');
   await chooseTheme(app, 'AMOLED theme');
   await saved('Theme', 3);
   assert.equal(await checkTheme(app, 'AMOLED theme'), true);
   app = await t.restart();
   await app.press('Settings');
+  await app.press('Appearance');
   assert.equal(await checkTheme(app, 'AMOLED theme'), true);
 });
 
 test('Scroll title is on by default and persists independently of Song title', async () => {
   let app = await t.start();
   await app.press('Settings');
+  await app.press('Appearance');
   assert.equal((await app.waitFor('Scroll title')).role, ROLE.check);
   assert.equal(await checked(app, 'Scroll title'), true);
   await app.press('Scroll title');
@@ -128,6 +141,7 @@ test('Scroll title is on by default and persists independently of Song title', a
   assert.equal(await checked(app, 'Scroll title'), false);
   app = await t.restart();
   await app.press('Settings');
+  await app.press('Appearance');
   assert.equal(await checked(app, 'Scroll title'), false);
   await app.press('Scroll title');
   await saved('BandScroll', 1);
@@ -137,12 +151,14 @@ test('Scroll title is on by default and persists independently of Song title', a
 test('Song covers is accessible, off by default, and persisted', async () => {
   let app = await t.start();
   await app.press('Settings');
+  await app.press('Appearance');
   assert.equal((await app.waitFor('Song covers')).role, ROLE.check);
   assert.equal(await checked(app, 'Song covers'), false);
   await app.press('Song covers');
   await saved('SongCovers', 1);
   app = await t.restart();
   await app.press('Settings');
+  await app.press('Appearance');
   assert.equal(await checked(app, 'Song covers'), true);
   await app.press('Song covers');
   await saved('SongCovers', 0);
@@ -152,6 +168,7 @@ test('Song covers is accessible, off by default, and persisted', async () => {
 test('Motion effects follows Windows until changed and never changes title scrolling', async () => {
   let app = await t.start({ env: { SPOTIBARX_ANIMATIONS: '0' } });
   await app.press('Settings');
+  await app.press('Appearance');
   assert.equal((await app.waitFor('Motion effects')).role, ROLE.check);
   assert.equal(await checked(app, 'Motion effects'), false);
   assert.equal(await checked(app, 'Scroll title'), true);
@@ -160,6 +177,7 @@ test('Motion effects follows Windows until changed and never changes title scrol
   assert.equal(await checked(app, 'Motion effects'), true);
   app = await t.restart();
   await app.press('Settings');
+  await app.press('Appearance');
   assert.equal(await checked(app, 'Motion effects'), true);
   await app.press('Motion effects');
   await saved('MotionEffects', 0);
@@ -170,10 +188,13 @@ test('Motion effects follows Windows until changed and never changes title scrol
 test('mouse switches reverse in Dark, Light and AMOLED without losing accessibility', async () => {
   const app = await t.start({ settings: { MotionEffects: 1 }, env: { SPOTIBARX_ANIMATIONS: '0' } });
   await app.press('Settings');
+  await app.press('Appearance');
   for (const theme of ['Dark theme', 'Light theme', 'AMOLED theme']) {
+    await app.press('Appearance');
     await chooseTheme(app, theme);
     for (const name of ['Glass', 'Song title', 'Scroll title', 'Progress line', 'Song covers', 'Startup', 'Media keys', 'Motion effects']) {
-      const first = await app.waitFor(name);
+      await app.press(['Startup','Media keys'].includes(name)?'General':'Appearance');
+    const first = await app.waitFor(name);
       assert.equal(first.role, ROLE.check, theme + ': ' + name);
       const was = (first.state & STATE_CHECKED) !== 0;
       if (theme === 'AMOLED theme' && name === 'Glass') {
@@ -188,4 +209,24 @@ test('mouse switches reverse in Dark, Light and AMOLED without losing accessibil
       await until(async () => (await checked(app, name)) === was, theme + ': ' + name + ' reversed');
     }
   }
+});
+
+test('sidebar sections expose their own settings and keyboard access to the other sections', async () => {
+  const app=await t.start();
+  await app.press('Settings');
+  assert.ok(await app.control('Startup'));
+  assert.ok(await app.control(/^Lyrics\. Sends song title/));
+  assert.equal(await app.control('Theme'),null);
+  await app.press('Appearance');
+  assert.ok(await app.control('Theme'));
+  assert.equal(await app.control('Startup'),null);
+  await app.press('Account');
+  assert.ok(await app.control('Spotify setup'));
+  assert.equal(await app.control('Song title'),null);
+  assert.equal(await app.control('Sign out'),null,'sign out is hidden without an account');
+  assert.ok(await app.control('Quit'));
+  await app.press('General');
+  await app.press('Shortcuts');
+  await app.press('Back');
+  assert.ok(await app.control('Startup'));
 });

@@ -510,7 +510,7 @@ pub struct Img {
 }
 
 /// The widest cover asked for, in pixels.
-pub const COVER_MAX: u32 = 256;
+pub const COVER_MAX: u32 = 640;
 /// How long a cover whose fetch failed waits before it is asked for again.
 const COVER_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -617,6 +617,9 @@ pub struct Ui {
     screen: Option<(View, bool, bool)>,
     screen_fade: Tween,
     screen_slide: Tween,
+    volume_fade: Tween,
+    sleep_fade: Tween,
+    volume_level: Tween,
     /// A slider being dragged, and its value (0 to 1).
     pub drag: Option<(Act, f32)>,
     /// The sheet of glass the flyout is made of while open, when Settings asks for it: where it was
@@ -700,6 +703,9 @@ impl Ui {
             screen: None,
             screen_fade: Tween::at(1.0),
             screen_slide: Tween::default(),
+            volume_fade: Tween::default(),
+            sleep_fade: Tween::default(),
+            volume_level: Tween::at(volume),
             drag: None,
             sheet: None,
             touched: (0.0, 0.0),
@@ -1409,6 +1415,9 @@ impl Ui {
     /// Opening a fresh flyout has its own existing window animation, not a stale screen animation.
     pub fn reset_motion(&mut self) {
         self.screen = None;
+        self.volume_fade = Tween::default();
+        self.sleep_fade = Tween::default();
+        self.volume_level = Tween::at(self.volume);
         self.screen_fade = Tween::at(1.0);
         self.screen_slide = Tween::default();
         self.fills = Fills::default();
@@ -1455,6 +1464,11 @@ impl Ui {
         }
         let mut moving = self.screen_fade.step(now, 1.0, enabled);
         moving |= self.screen_slide.step(now, 0.0, enabled);
+        moving |= self.volume_fade.step(now, f32::from(u8::from(self.vol_open)), enabled);
+        moving |= self.sleep_fade.step(now, f32::from(u8::from(self.sleep_open)), enabled);
+        // Direct manipulation follows the pointer. Ease keyboard, mute and wheel changes.
+        let ease = enabled && self.vol_open && !matches!(self.drag, Some((Act::Volume, _)));
+        moving |= self.volume_level.step(now, self.volume, ease);
         let targets = self.switch_targets();
         for (t, target) in self.switches.iter_mut().zip(targets) {
             moving |= t.step(now, target, enabled);
@@ -1600,7 +1614,7 @@ impl Ui {
 
     pub fn request_cover_priority(&mut self, url: &str, px: u32, urgent: bool) {
         if !crate::covers::valid_url(url) { return; }
-        let px=px.clamp(16,COVER_MAX);
+        let px=px.clamp(16, if urgent { COVER_MAX } else { 256 });
         let upgrade=self.images.get(url).is_some_and(|i| urgent && px>i.requested && px>i.size && px>=184);
         if upgrade {
             if let Some(i)=self.images.get_mut(url) { i.requested=px; i.urgent=true; }
@@ -1777,8 +1791,27 @@ impl Ui {
         }
         if self.dock_top.is_none() { self.vol_open = false; self.sleep_open = false; }
         if !self.signed_in() && self.sleep_until.is_none() { self.sleep_open = false; }
-        if self.vol_open { self.volume_menu(p, t, 255.0); }
-        if self.sleep_open { self.sleep_menu(p,t); }
+        // Keep a closing popup visible without letting it intercept clicks or keyboard focus.
+        if self.dock_top.is_some() {
+            for (volume, open, opacity) in [
+                (true, self.vol_open, self.volume_fade.value()),
+                (false, self.sleep_open, self.sleep_fade.value()),
+            ] {
+                if !open && (opacity == 0.0 || self.vol_open || self.sleep_open) { continue; }
+                let start = self.hits.len();
+                let layer = p.begin_motion(outer, 0.0, opacity);
+                if volume {
+                    self.volume_menu(p, t, 255.0);
+                } else {
+                    self.sleep_menu(p, &base);
+                }
+                p.end_motion(layer);
+                if !open {
+                    self.hits.truncate(start);
+                    self.pop = None;
+                }
+            }
+        }
         if self.theme_open { self.theme_menu(p, t); }
         self.focus_ring(p, t);
         if let Some(msg) = self.toast.clone() {
@@ -2570,7 +2603,11 @@ impl Ui {
         p.icon(if vol <= 0.001 { Icon::Mute } else { Icon::Volume }, mute.left + 16.0, cy, ICON, if self.hot(Act::Mute) { t.text } else { t.muted });
         let (v0, v1) = (mute.right + 6.0, r.right - 12.0 - 30.0 - 6.0);
         self.vol_bar = (v0, v1);
-        self.slider(p, t, (v0, v1), cy, vol.clamp(0.0, 1.0), true);
+        let level = match self.drag {
+            Some((Act::Volume, v)) => v,
+            _ => self.volume_level.value(),
+        };
+        self.slider(p, t, (v0, v1), cy, level.clamp(0.0, 1.0), true);
         self.add(rect(v0 - 6.0, cy - 10.0, v1 - v0 + 12.0, 20.0), Act::Volume);
         let level = format!("{}%", (vol.clamp(0.0, 1.0) * 100.0).round() as u32);
         p.text(&level, Font::MenuTiny, rect(r.right - 12.0 - 30.0, cy - 7.0, 30.0, 14.0), t.faint, Align::Right, true);
@@ -2830,13 +2867,17 @@ fn icon_box(cx: f32, cy: f32) -> D2D_RECT_F {
 
 /// What floats above the rest (the volume pop-up and messages): a raised surface with an edge and
 /// a soft shadow.
+fn popup_background(t: &Theme) -> Rgb {
+    if t.bg.0 == 0 { t.bg } else if t.dark { t.dock.mix(t.text, 0.05) } else { Rgb(0xFFFFFF) }
+}
+
 fn popover(p: &Paint, t: &Theme, r: D2D_RECT_F) {
     for s in 1..=4 {
         let s = s as f32 * 1.5;
         let shadow = D2D_RECT_F { left: r.left - s, top: r.top - s + 3.0, right: r.right + s, bottom: r.bottom + s + 3.0 };
         p.fill(shadow, R_POP + s, Rgb(0), if t.dark { 0.06 } else { 0.035 });
     }
-    p.fill(r, R_POP, if t.dark { t.dock.mix(t.text, 0.05) } else { Rgb(0xFFFFFF) }, 1.0);
+    p.fill(r, R_POP, popup_background(t), 1.0);
     p.outline(r, R_POP, t.edge.mix(t.text, 0.06), 1.0, 1.0);
 }
 
@@ -2891,6 +2932,41 @@ pub fn clock(ms: f64) -> String {
 #[cfg(test)]
 mod sleep_tests {
     use super::*;
+    #[test]
+    fn current_art_upgrades_once_at_double_scale() {
+        let mut ui = Ui::new(0.5, Flags::default(), false);
+        let url = "https://i.scdn.co/image/test";
+        ui.request_cover_priority(url, 40, true);
+        ui.now.img = url.to_owned();
+        ui.request_cover(url, 368);
+        ui.request_cover(url, 368);
+        assert_eq!(ui.want.len(), 2);
+        assert_eq!(ui.want[1].1, 368);
+        ui.request_cover("https://i.scdn.co/image/row", 368);
+        assert_eq!(ui.want[2].1, 256);
+    }
+
+    #[test]
+    fn popup_palette_and_motion() {
+        assert_eq!(popup_background(&Theme::amoled().menu()).0, 0);
+        assert_ne!(popup_background(&Theme::new(true).menu()).0, 0);
+        assert_eq!(popup_background(&Theme::new(false).menu()).0, 0xFFFFFF);
+        let mut ui = Ui::new(0.5, Flags::default(), false);
+        let now = Instant::now();
+        ui.vol_open = true;
+        ui.volume = 1.0;
+        ui.motion_step(now, true);
+        let mid = now + std::time::Duration::from_millis(60);
+        ui.motion_step(mid, true);
+        assert!(ui.volume_fade.value() > 0.0 && ui.volume_fade.value() < 1.0);
+        assert!(ui.volume_level.value() > 0.5 && ui.volume_level.value() < 1.0);
+        ui.vol_open = false;
+        ui.sleep_open = true;
+        ui.motion_step(mid, false);
+        assert_eq!(ui.volume_fade.value(), 0.0);
+        assert_eq!(ui.sleep_fade.value(), 1.0);
+    }
+
     #[test]
     fn countdown_rounds_up_and_never_underflows(){
         use std::time::Duration;

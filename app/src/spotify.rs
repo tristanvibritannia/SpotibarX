@@ -398,7 +398,8 @@ impl Api{
         if !id_ok(id){return Err(0)}
         let track=self.read(&format!("/v1/tracks/{id}"))?;
         let original=text(get(&track,"linked_from"),"uri");
-        Ok((image(get(&track,"album")),if track_uri(&original){original}else{String::new()},get(get(&track,"album"),"name").str().filter(|s|crate::lyrics::metadata_ok(s)).unwrap_or("").to_owned()))
+        let art = crate::covers::player_art(get(get(&track, "album"), "images").array());
+        Ok((art.unwrap_or_default().to_owned(),if track_uri(&original){original}else{String::new()},get(get(&track,"album"),"name").str().filter(|s|crate::lyrics::metadata_ok(s)).unwrap_or("").to_owned()))
     }
     pub fn playlists(&mut self, force: bool)->String{
         // Never reveal disk-cached private playlists until Spotify has accepted the saved sign-in.

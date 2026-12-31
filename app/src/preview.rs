@@ -875,6 +875,17 @@ pub fn run(dir: Option<&String>) {
     }));
     results.push(flyout(&g, &dir, "amoled-settings", true, |ui| { ui.view = View::Settings; ui.flags.theme = 3; }));
     results.push(flyout(&g, &dir, "amoled-playing", true, |ui| { ui.now = playing(false); ui.flags.theme = 3; }));
+    results.push(flyout(&g, &dir, "amoled-volume", true, |ui| {
+        ui.now = playing(false);
+        ui.flags.theme = 3;
+        ui.vol_open = true;
+    }));
+    results.push(flyout(&g, &dir, "amoled-sleep", true, |ui| {
+        ui.now = playing(false);
+        ui.flags.theme = 3;
+        ui.sleep_open = true;
+        ui.hover = Some(Act::SleepMinutes(15));
+    }));
     // The keyboard focus ring on a list row, the round play button and a settings choice.
     results.push(flyout(&g, &dir, "focus-row", true, |ui| {
         ui.now = playing(false);

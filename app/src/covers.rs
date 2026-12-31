@@ -8,6 +8,19 @@ fn source(url:&str)->Option<(&str,&str)>{
     Some((host,path))
 }
 pub fn valid_url(url:&str)->bool{source(url).is_some()}
+
+/// Keep the first trusted source on ties or if the provider omits dimensions.
+pub fn player_art(images: &[crate::Value]) -> Option<&str> {
+    use crate::spotify::{get, num};
+    images.iter().rev().filter_map(|v| {
+        let url = get(v, "url").str().filter(|s| valid_url(s))?;
+        let width = num(v, "width");
+        let height = num(v, "height");
+        let side = if width == 0 || height == 0 { width.max(height) } else { width.min(height) };
+        Some((side, url))
+    }).max_by_key(|&(side, _)| side).map(|(_, url)| url)
+}
+
 pub fn load(url:&str,size:u32)->Option<Vec<u8>>{
     if !(1..=panel::COVER_MAX).contains(&size){return None}
     let (host,path)=source(url)?;
@@ -36,6 +49,17 @@ pub fn load(url:&str,size:u32)->Option<Vec<u8>>{
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn player_uses_largest_trusted_square() {
+        let images = crate::json::parse(r#"[
+            {"width":64,"url":"https://i.scdn.co/small"},
+            {"width":640,"height":640,"url":"https://i.scdn.co/large"},
+            {"width":900,"height":900,"url":"https://example.org/bad"},
+            {"width":300,"url":"https://i.scdn.co/medium"}
+        ]"#).unwrap();
+        assert_eq!(super::player_art(images.array()), Some("https://i.scdn.co/large"));
+    }
+
     #[test]
     fn only_official_https_cover_urls() {
         assert!(super::valid_url("https://i.scdn.co/image/test"));

@@ -1307,6 +1307,9 @@ impl Ui {
 
     /// The status a screen reader can read out: what is wrong, or what is happening.
     pub fn accessible_status(&self) -> Option<String> {
+        if self.picker.open {
+            return Some(format!("{} {}",self.picker.title(),self.picker.message()).trim().to_owned());
+        }
         if let Some(t) = &self.toast {
             return Some(t.clone());
         }
@@ -1614,7 +1617,7 @@ impl Ui {
         // The same song from another album counts as being there.
         let same = |t: &Track| t.uri == n.uri || (!n.from.is_empty() && t.uri == n.from) || (t.name == n.name && t.artists == n.artists);
         if songs.items.iter().any(same) {Some(true)}
-        else if songs.msg.as_ref().is_some_and(|m|m.starts_with("Saved copy")) {None}
+        else if songs.more || songs.msg.is_some() {None}
         else {Some(false)}
     }
 

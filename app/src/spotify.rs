@@ -180,11 +180,11 @@ impl Api{
         let (key,user)=self.row_binding()?;
         let cache=RowCache::load(&crate::store::library_rows_path(),&key,&user);
         let row=cache.get(id)?;
-        if !row.complete || library_cache::now().checked_sub(row.fetched)? >= library_cache::FRESH_FOR {return None}
+        if (!row.complete && id!="liked") || library_cache::now().checked_sub(row.fetched)? >= library_cache::FRESH_FOR {return None}
         if id=="liked" {
             self.liked_uris=json::parse(&row.items)?.array().iter().map(|r|text(r,"uri")).collect();
         }
-        Some(format!(r#"{{"t":"tracks","id":{},"offset":0,"readable":true,"more":false,"items":{}}}"#,js(id),row.items))
+        Some(format!(r#"{{"t":"tracks","id":{},"offset":0,"readable":true,"more":{},"items":{}}}"#,js(id),!row.complete,row.items))
     }
     pub fn cached_tracks(&self,id:&str,status:u32)->Option<String>{
         if !(status==0 || status==429 || (500..600).contains(&status)) || !self.owns_cached_list(id){return None}
@@ -338,16 +338,27 @@ impl Api{
         }
     }
     fn call(&mut self,path:&str,method:&str,body:&str)->Result<Value,u32>{
+        self.call_with(path, |access| http("api.spotify.com",path,method,access,body))
+    }
+    fn call_with(&mut self,path:&str,mut send:impl FnMut(&str)->Option<(u32,Vec<u8>,u64)>)->Result<Value,u32>{
         let route = Route::of(path);
         if self.limit(route).is_some() { return Err(429) }
         let mut refreshed = self.retry_only;
+        let mut backed_off = false;
         loop {
             if !self.token(){return Err(401)}
             if self.limit(route).is_some() { return Err(429); }
-            let (s,b,retry)=http("api.spotify.com",path,method,&self.access,body).ok_or(0u32)?;
+            let (s,b,retry)=send(&self.access).ok_or(0u32)?;
             if s==401 && !refreshed { self.until=None; refreshed=true; continue }
             if s==429 {
                 self.throttle(route, &b, retry);
+                // Keep the single short index retry for ordinary burst throttling only.
+                if route==Route::Playlists && !backed_off && retry<=30 &&
+                    !quota_exceeded(&b) && self.limit(route).is_some_and(|l|!l.quota) {
+                    backed_off=true;
+                    std::thread::sleep(Duration::from_secs(retry.max(1)));
+                    continue;
+                }
                 return Err(429)
             }
             if !(200..300).contains(&s){return Err(s)}
@@ -374,6 +385,9 @@ impl Api{
         self.product = text(&data,"product");
         self.profile_verified = true;
         Ok(())
+    }
+    pub fn wait_message(&self,path:&str)->String{
+        self.limited_message(Route::of(path)).unwrap_or_else(||library_error(429).into())
     }
     fn limited_message(&self, route: Route) -> Option<String> {
         let l = self.limit(route)?;
@@ -850,15 +864,24 @@ mod tests{
     #[test] fn pkce_vector(){assert_eq!(challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").unwrap(),"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");}
     #[test]
     fn mocked_quota_blocks_calls_and_survives_restart() {
-        let mut api=Api::default();
-        api.throttle(Route::Playback, br#"{"error":{"status":429,"reason":"QUOTA_EXCEEDED"}}"#,14100);
+        let mut api=Api{until:Some(Instant::now()+Duration::from_secs(3600)),..Default::default()};
+        assert_eq!(api.call_with("/v1/me/playlists",|_|Some((429,br#"{"reason":"QUOTA_EXCEEDED"}"#.to_vec(),1))),Err(429));
+        let mut attempts=0;
+        let mut wire=|_:&str|{
+            attempts+=1;
+            Some((429,br#"{"error":{"status":429,"reason":"QUOTA_EXCEEDED"}}"#.to_vec(),14100))
+        };
+        assert_eq!(api.call_with("/v1/me/player/devices",&mut wire),Err(429));
+        assert_eq!(api.call_with("/v1/me/player",&mut wire),Err(429));
+        assert_eq!(attempts,1);
+        assert_eq!(api.call_with("/v1/me/tracks",|_|Some((200,b"{}".to_vec(),0))),Ok(Value::Object(vec![])));
         api.throttle(Route::Playback, b"{}", 2);
         let saved=api.limit(Route::Playback).unwrap().encode(100);
         assert!(api.playback_retry_at().is_none());
         assert_eq!(api.read("/v1/me/player/devices"),Err(429));
         let mut reopened=Api::default();
         reopened.limits.lock().unwrap()[Route::Playback as usize]=Limit::decode(&saved,101);
-        assert_eq!(reopened.call("/v1/me/player","PUT","{}"),Err(429));
+        assert_eq!(reopened.call_with("/v1/me/player",|_|panic!("blocked request reached transport")),Err(429));
         assert!(reopened.playback_retry_at().is_none());
         assert!(Limit::decode(&saved,14202).is_none());
         assert!(quota_exceeded(br#"{"reason":"QUOTA_EXCEEDED"}"#));

@@ -89,7 +89,7 @@ export const likedSongs = n => Array.from({ length: n }, (_, j) => ({
 export const albums = (names, songs = 3) => names.map((name, i) => {
   const uri = `spotify:album:al${i}`, images = [{ url: `https://i.scdn.co/image/c${i + 4}`, width: 300, height: 300 }];
   return { uri, name, tracks: Array.from({ length: songs }, (_, j) => ({ name: `${name} ${j + 1}`, uri: `spotify:track:al${i}x${j}`,
-    duration_ms: 190_000 + j * 1000, artists: [{ name: `Band ${i + 1}` }], album: { uri, name, images } })) };
+    duration_ms: 190_000 + j * 1000, id: `al${i}x${j}`, artists: [{ id: `band${i}`, name: `Band ${i + 1}` }], album: { id: `al${i}`, uri, name, images } })) };
 });
 
 /// What a sign-in from before SpotibarX could add songs or list the liked ones allows (0.2.5 and older).
@@ -424,6 +424,17 @@ export async function startFakeSpotify({ certDir, clientId }) {
       const uri = 'spotify:track:' + p.slice(7);
       const track = [...Object.values(s.lib.tracks).flat(), ...s.liked, ...s.after, ...s.albums.flatMap(a=>a.tracks)].find(t=>t.uri===uri);
       return track ? send(res,200,track) : apiError(res,404,'Track not found');
+    }
+    if (req.method === 'GET' && /^artists\/band\d+\/albums$/.test(p)) {
+      const i = Number(p.split('/')[1].slice(4));
+      if (limit > 10 || !s.albums[i]) return apiError(res,400,'Invalid artist');
+      const album = s.albums[i].tracks[0].album;
+      return send(res,200,page([album],offset,limit,p));
+    }
+    if (req.method === 'GET' && /^albums\/al\d+\/tracks$/.test(p)) {
+      const i = Number(p.split('/')[1].slice(2));
+      if (limit > 50 || !s.albums[i]) return apiError(res,400,'Invalid album');
+      return send(res,200,page(s.albums[i].tracks,offset,limit,p));
     }
     if (req.method === 'GET' && p === 'search') {
       // Development Mode apps get at most 10 (seen 2026-12-26).

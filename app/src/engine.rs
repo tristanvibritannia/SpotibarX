@@ -210,7 +210,7 @@ impl Work {
         }
         r.unwrap_or_else(|e|match self{
             Self::Browse=>unreachable!(),
-            Self::Search=>format!(r#"{{"t":"found","n":{},"msg":{}}}"#,num(m,"n"),js(if e==429{"Spotify is limiting searches just now. Try again in a while."}else{"Couldn’t search. Press Enter to try again."})),
+            Self::Search=>format!(r#"{{"t":"found","n":{},"msg":{}}}"#,num(m,"n"),js(&if e==429 {format!("Spotify is limiting searches. {}",api.wait_message("/v1/search"))}else{"Couldn’t search. Press Enter to try again.".into()})),
             Self::Tracks=>api.cached_tracks(&text(m,"id"),e).unwrap_or_else(||format!(r#"{{"t":"tracks","id":{},"items":[],"readable":false,"ask":false{} }}"#,js(&text(m,"id")),if e==403{String::new()}else{format!(r#","msg":{}"#,js(&api.tracks_error(&text(m,"id"),e)))})),
             Self::Queue=>format!(r#"{{"t":"queue","n":{},"status":{e},"msg":{}}}"#,num(m,"n"),js(&api.queue_error(e))),
             Self::Recent=>api.cached_tracks(crate::spotify::RECENT_ID,e).unwrap_or_else(||{
@@ -414,6 +414,7 @@ fn run(out:Out,rx:Receiver<Input>,tx:SyncSender<Input>,mut force:bool){
                     Ok(s)=>out.post(s),
                     Err(403)=>if let Some(url)=api.more(m){out.post(format!(r#"{{"t":"authUrl","url":{},"more":{}}}"#,js(&url),js(&kind)))}
                         else{out.error("Could not start Spotify authorization. Try again.");out.post(r#"{"t":"added","ok":false}"#.into());},
+                    Err(429)=>out.post(format!(r#"{{"t":"added","ok":false,"msg":{}}}"#,js(&api.wait_message("/v1/playlists/items")))),
                     _=>out.post(format!(r#"{{"t":"added","ok":false,"msg":{}}}"#,js(if remove{"Couldn’t remove that song. Try again."}else{"Couldn’t add that song. Try again."}))),
                 }
             }
@@ -452,7 +453,7 @@ fn run(out:Out,rx:Receiver<Input>,tx:SyncSender<Input>,mut force:bool){
                         Ok(())=>true,
                         Err(429) if !retrying=>{
                             if let Some(at)=api.playback_retry_at(){deferred=Some((at,m));}
-                            else{out.error("Couldn’t start playback (HTTP 429).");}
+                            else{out.error(&api.wait_message("/v1/me/player/play"));}
                             false
                         }
                         Err(status)=>{

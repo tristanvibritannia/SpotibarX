@@ -1137,7 +1137,7 @@ fn know_songs(app: &mut App) {
     } else if app.ui.home.is_empty() {
         app.ui.home = app.last.as_ref().map(|l| l.uri.clone()).unwrap_or_default();
     }
-    if !panel_visible(app) || app.fade_to == 0.0 || app.ui.now.paused || app.ui.view != View::Main {
+    if !panel_visible(app) || app.fade_to == 0.0 || app.ui.now.paused || app.ui.picker.open || matches!(app.ui.view,View::Settings|View::Shortcuts) {
         return;
     }
     let Some(i) = app.ui.source() else { return };
@@ -1228,7 +1228,7 @@ fn drop_jump(app: &mut App) {
 fn songs_of<'a>(app: &'a App, ctx: &str) -> Option<&'a [Track]> {
     let pl = app.ui.playlists.as_ref()?.iter().find(|p| p.uri == ctx)?;
     // Cached rows can be stale or partial; let Spotify handle skips instead of guessing.
-    app.ui.tracks.get(&pl.id).filter(|t|!t.msg.as_ref().is_some_and(|m|m.starts_with("Saved copy"))).map(|t| t.items.as_slice())
+    app.ui.tracks.get(&pl.id).filter(|t| !t.more && t.msg.is_none() && t.readable).map(|t| t.items.as_slice())
 }
 
 /// The song `step` places from the current one in its playlist, passing over those that can't
@@ -1334,7 +1334,7 @@ fn search(app: &mut App) {
         let _ = KillTimer(Some(app.panel), T_SEARCH);
     }
     if app.ui.sifting {
-        return; // the open playlist's songs are all here
+        return; // playlist filtering is local, and the renderer pages a partial list as needed
     }
     let s = &mut app.ui.search;
     let query = s.query();
@@ -2431,6 +2431,7 @@ fn on_engine(app: &mut App, raw: &str) {
         }
         "trackCover" => {
             app.ui.picker.details(&v);
+            if app.ui.picker.open {invalidate(app.panel);}
             let url = text(&v, "img");
             if app.ui.now.active && app.ui.now.uri == text(&v,"uri") {
                 app.ui.now.details_pending=false;

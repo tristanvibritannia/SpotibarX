@@ -482,3 +482,47 @@ test('the scroll bar drags and jumps, and lets go', async () => {
   const at = Number(/^Song 1\.(\d+)/.exec((await songs(app))[0])[1]);
   assert.ok(at > 100 && at < 135, `halfway, at song ${at}`);
 });
+
+test('a quota survives Retry and restart while cached searches remain playable', async () => {
+  let app = await open();
+  await app.type('meadow');
+  await app.waitFor('Meadow 1 by Band 2');
+  await app.press(ID.back);
+  t.fake.fail('GET', SEARCH, 429, {
+    headers: { 'Retry-After': '14100' },
+    body: { error: { status: 429, reason: 'QUOTA_EXCEEDED' } },
+  });
+  await app.press('Search');
+  await app.type('harbour');
+  await app.waitStatus(/quota reached/);
+  await app.key(VK.enter);
+  await pause(SETTLED);
+  assert.deepEqual(asked(), ['meadow','harbour']);
+  app = await t.restart();
+  await app.waitFor('Playlist 1, 5 songs');
+  await app.press('Search');
+  await app.type('harbour');
+  await app.waitStatus(/quota reached/);
+  await app.press(ID.back);
+  await app.press('Search');
+  await app.type('meadow');
+  await app.waitFor('Meadow 1 by Band 2');
+  assert.deepEqual(asked(), ['meadow','harbour']);
+});
+
+test('browse a release and reopen its cached tracks without another catalog call', async () => {
+  const app = await open();
+  await app.type('meadow');
+  await app.press('Meadow 1 by Band 2');
+  await app.waitFor('Meadow 1 by Band 2, playing');
+  await app.press('Player options');
+  await app.press('Browse artist');
+  await app.press('Meadow');
+  await app.waitFor('Meadow 2');
+  await app.press('Back');
+  await app.press('Meadow');
+  await app.press('Meadow 2');
+  await until(() => t.fake.playback?.index === 1, 'album track to play');
+  assert.equal(t.fake.find('GET','/v1/artists/band1/albums').length,1);
+  assert.equal(t.fake.find('GET','/v1/albums/al1/tracks').length,1);
+});

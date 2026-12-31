@@ -48,7 +48,7 @@ Assume a healthy session, at most 50 playlists, enough permissions, no token ref
 - The existing authenticated index and owned, liked and recent rows have a seven-day fallback window. Rows retain the existing 16-list, 1,000-row per list, 2 MiB aggregate limits. A partial saved copy is only a prefix. Sign-out clears private caches.
 - Search and catalog metadata use 64 direct-mapped slots of at most 64 KiB each. The slot key includes the client and authenticated user. Collisions evict a previous entry. Query text is hashed in the key. Returned titles and metadata are local files. Do not treat these files as encrypted. Expired results may be reused for up to seven days on a network error, 429 or 5xx.
 - Each endpoint family has a monotonic in-process wait and an absolute deadline in the local Windows profile. No token or search term is stored with a deadline. Retry, restart and sign-out do not clear it. Unrelated endpoints keep their own waits. Families are conservative local groupings, not Spotify's undisclosed buckets. The system clock and writable local profile are required for restart recovery.
-- Only an explicit QUOTA_EXCEEDED reason is treated as quota exhaustion. An ordinary 429 is also blocked until Retry-After. Missing or invalid headers use a 60-second fallback. No quota retry loop or scheduled replay is created.
+- Only an explicit QUOTA_EXCEEDED reason is treated as quota exhaustion. An ordinary 429 is also blocked until Retry-After. A short ordinary playlist index throttle permits one delayed retry. Missing or invalid headers use a 60-second fallback. No quota retry loop or scheduled replay is created.
 
 ## References
 

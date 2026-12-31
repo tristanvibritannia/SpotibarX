@@ -159,6 +159,9 @@ export async function resetProfile(driver) {
   rmSync(LIBRARY_CACHE, { force: true });
   rmSync(LIBRARY_ROWS_CACHE, { force: true });
   rmSync(FAVOURITES, { force: true });
+  for (let i = 0; i < 64; ++i) {
+    rmSync(join(process.env.LOCALAPPDATA, `SpotibarX-${PROFILE}`, 'metadata-v1', `${i}.json`), { force: true });
+  }
 }
 
 /// One run of the app. `signedIn` stores a refresh token from the fake first, as if the user

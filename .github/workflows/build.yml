@@ -1,0 +1,240 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the approved release (main only)'
+        required: true
+        default: false
+        type: boolean
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Rust stable (MSVC) and Clippy
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Debug build
+        run: |
+          . .\scripts\env.ps1
+          Get-Command rc.exe -ErrorAction Stop | Out-Null
+          cargo build --locked --config 'target.x86_64-pc-windows-msvc.rustflags=["-Dwarnings"]'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Clippy
+        run: |
+          . .\scripts\env.ps1
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Rust unit tests
+        run: |
+          . .\scripts\env.ps1
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Release build
+        run: |
+          . .\scripts\env.ps1
+          Invoke-ReleaseBuild --locked --config 'target.x86_64-pc-windows-msvc.rustflags=["-Dwarnings"]'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target\release\spotibarx.exe "$env:RUNNER_TEMP\SpotibarX.exe"
+
+      - name: Upload release executable
+        uses: actions/upload-artifact@v6
+        with:
+          name: SpotibarX-exe
+          path: ${{ runner.temp }}/SpotibarX.exe
+          if-no-files-found: error
+
+      - name: Draw debug previews
+        run: |
+          foreach ($scale in @('1', '1.25', '1.5')) {
+            $env:SPOTIBARX_PREVIEW_SCALE = $scale
+            $out = Join-Path $env:RUNNER_TEMP "spotibarx-preview/$scale"
+            New-Item -ItemType Directory -Force $out | Out-Null
+            & .\target\debug\spotibarx.exe --preview $out 2>&1 | Tee-Object -Variable preview
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (($preview -join "`n") -notmatch '(?m)^preview: \d+ images in .*?, 0 failed\s*$') {
+              throw "Preview did not report successful rendering at $scale."
+            }
+            if (-not (Get-ChildItem $out -Filter '*.png' -File)) { throw "No preview images at $scale." }
+          }
+
+      - name: Upload preview images
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: SpotibarX-previews
+          path: ${{ runner.temp }}/spotibarx-preview/**/*.png
+          if-no-files-found: ignore
+
+      - name: Upload debug executable for e2e
+        uses: actions/upload-artifact@v6
+        with:
+          name: SpotibarX-debug
+          path: app/target/debug/spotibarx.exe
+          if-no-files-found: error
+
+  e2e:
+    needs: build
+    permissions:
+      contents: read
+      actions: read
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: app/e2e
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: SpotibarX-debug
+          path: app/target/debug
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install test dependencies and Chromium
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --no-install playwright-core install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify strict E2E result classifier
+        run: |
+          node --test ci-result.test.mjs soloist.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Capture the unchanged recovery binary once on the audit branch. It came
+      # from the verified baseline-import build; no new app code or real credentials.
+      - uses: actions/download-artifact@v6
+        if: github.event_name == 'pull_request' && github.head_ref == 'minplayer/audit-fixes'
+        with:
+          name: SpotibarX-debug
+          path: app/target/baseline
+          github-token: ${{ github.token }}
+          run-id: 52339549768
+      - name: Measure unchanged recovery baseline
+        if: github.event_name == 'pull_request' && github.head_ref == 'minplayer/audit-fixes'
+        env:
+          SPOTIBARX_E2E_PROFILE: ciprobe
+          SPOTIBARX_CI_MEASURE: '1'
+          SPOTIBARX_CI_MEASURE_LABEL: baseline
+          SPOTIBARX_E2E_EXE: ${{ github.workspace }}/app/target/baseline/spotibarx.exe
+        run: |
+          node ci-probe.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify native player initialization and measure idle
+        env:
+          SPOTIBARX_E2E_PROFILE: ciprobe
+          SPOTIBARX_CI_MEASURE: '1'
+          SPOTIBARX_CI_LYRICS: '1'
+        run: |
+          node ci-probe.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Measure live popup motion
+        if: github.head_ref == 'minplayer/compact-native-menu'
+        env:
+          SPOTIBARX_E2E_PROFILE: ciprobe
+        run: |
+          node motion-probe.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run all Windows end-to-end tests
+        id: tests
+        if: ${{ always() && !cancelled() }}
+        env:
+          CI_WEBVIEW2_APPROVED: 'false'
+        run: |
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  release:
+    needs: [build, e2e]
+    # Releases require owner approval. The version-specific release merge titles support
+    # publishing when the manual dispatch UI is unavailable; later pushes remain
+    # build-only unless explicitly dispatched.
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
+       (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v2.0.0') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.0.0'))))
+    runs-on: windows-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: SpotibarX-exe
+          path: dist
+      - name: Publish a release for this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Item dist/SpotibarX.exe).VersionInfo.ProductVersion
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid executable version.' }
+          $tag = "v$version"
+          $title = "SpotibarX $version"
+          # Preserve any previous release of the same version; never overwrite its artifact.
+          gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $tag = "build-$env:GITHUB_SHA"
+            $title = "SpotibarX $version ($($env:GITHUB_SHA.Substring(0, 12)))"
+          }
+          $hash = (Get-FileHash dist/SpotibarX.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  SpotibarX.exe" | Set-Content dist/SpotibarX.exe.sha256 -Encoding ascii
+          $notes = "Windows x64 CI build. Manual download; no automatic updater. Spotify Soloist is not bundled."
+          if ($version -eq '1.0.1') {
+            $notes = "Optional native Lyrics view (off by default), synchronized highlighting, line-to-seek, plain lyrics fallback, and bounded anonymous LRCLIB requests. Rapid play/pause state handling improved. $notes"
+          }
+          if ($version -eq '2.0.0') {
+            $notes = "Right-click song rows or use the keyboard context-menu key to add songs to your own playlists and remove all copies from the source playlist. Lyrics and existing playback functionality are preserved. $notes"
+          }
+          if ($version -eq '3.0.0') {
+            $notes = @"
+          - Account-bound, size-limited local library cache with fallback during temporary Spotify API failures, seven-day expiry and sign-out clearing.
+          - Recently Played: view up to 50 recent tracks on demand.
+          - Favourite playlists: pin and unpin playlists locally, per account.
+          - Mini Queue: read-only view of up to six upcoming tracks or episodes, with refresh while visible.
+          - Sleep timer: set, change or cancel a countdown that pauses playback at expiry, even when the flyout is hidden.
+
+          Local-only data stays on your PC. No new runtime dependencies or WebViews.
+
+          $notes
+          "@
+          }
+          $notes += "`n`nSHA-256 (SpotibarX.exe): $hash"
+          gh release create $tag dist/SpotibarX.exe dist/SpotibarX.exe.sha256 --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title $title --notes $notes --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $asset = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets --jq '.assets[] | select(.name == "SpotibarX.exe") | .name'
+          if ($LASTEXITCODE -ne 0 -or $asset -ne 'SpotibarX.exe') { throw 'Published release is missing SpotibarX.exe.' }
+          Write-Host "Verified published release asset: $asset"

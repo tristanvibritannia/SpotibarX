@@ -1,0 +1,6 @@
+/app/target/
+/app/dist/
+*.res
+/.tmp/
+/media/
+/app/e2e/node_modules/

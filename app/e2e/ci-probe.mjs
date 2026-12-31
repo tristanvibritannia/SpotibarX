@@ -12,6 +12,9 @@ let driver, app, result;
 try {
   driver = await Driver.start();
   await resetProfile(driver);
+  // Use the same isolated stand-in taskbar that widget.test.mjs creates; otherwise
+  // the private desktop has no taskbar to measure placement against.
+  await driver.cmd('taskbar');
   // Include the fixture's credential preparation and desktop attach in this reproducible
   // harness-to-window timing; this is not a real Spotify or cold OS startup benchmark.
   const startupStart = performance.now();

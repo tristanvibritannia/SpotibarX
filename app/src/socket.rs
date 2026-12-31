@@ -32,7 +32,9 @@ pub fn state(v:&Value,desired:(Option<bool>,Option<u8>))->String{
     if !yes(v,"is_active") || !uri.starts_with("spotify:") || uri.len()>512 || status=="idle"{return r#"{"t":"state","active":false}"#.into()}
     let name=|d:&Value|text(get(d,"identity"),"name").chars().take(512).collect::<String>();
     let artists=get(d,"creators").array().iter().take(32).map(|a|name(get(get(a,"entity"),"decorations"))).collect::<Vec<_>>().join(", ");
-    fn cover(d:&Value)->Option<&str>{get(get(d,"visual_identity"),"cover").array().iter().find_map(|v|get(v,"url").str().filter(|s|crate::covers::valid_url(s)))}
+    fn cover(d: &Value) -> Option<&str> {
+        crate::covers::player_art(get(get(d, "visual_identity"), "cover").array())
+    }
     let parent=get(get(get(d,"parent"),"entity"),"decorations");
     let img=cover(d).or_else(||cover(parent)).unwrap_or("");
     let ctx=text(get(v,"context"),"uri");

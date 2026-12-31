@@ -2,6 +2,12 @@ Release History
 
 Detailed information about the features and functionality included in previous releases (newest first)
 
+[3.3.0] - Unreleased
+
+A native guided Spotify setup separates executable selection, secure Soloist key setup and Web API configuration. Each step explains failures and supports going back without starting over. A completed native configuration opens Spotify authorization directly, reports pairing separately, and displays completion only after the playback connection is confirmed. Existing installations continue using their saved configuration.
+
+The Windows CI startup probe measures the test fixture's time to initial windows, taskbar placement, and connected library, together with the existing idle and playback measurements. It does not measure real Soloist resource usage.
+
 [3.0.0] - 2026-12-30
 
 The 'MinPlayer' project has been renamed 'SpotibarX'. Whilst retaining many of the same functions, this version establishes a distinct application and associated local data store, and does not automatically migrate existing users' data

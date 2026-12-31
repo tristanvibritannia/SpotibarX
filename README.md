@@ -20,17 +20,17 @@ A small native implementation of a Spotify player within the Windows taskbar, wr
 
 ## Installation
 
-1. Obtain and execute [SpotibarX.exe](https://github.com/tristanvibritannia/SpotibarX/releases/latest)
-2. Obtain and unpack Spotify Soloist
-3. Configure SpotibarX with the appropriate paths and Soloist API details
-4. Set-up a new application within the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard)
-5. Enable access to the Web API, and provide the following as a 'redirect uri':
+1. Download and run [SpotibarX.exe](https://github.com/tristanvibritannia/SpotibarX/releases/latest).
+2. Follow the native Spotify setup wizard. Download and extract the official Spotify Soloist Windows archive, then choose its `soloist.exe`.
+3. Generate your personal Soloist API key from Spotify and enter it in SpotibarX. It is submitted directly to Soloist, not to the browser.
+4. Create a Web API application in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), select Web API, and register this exact redirect URI (the wizard includes a Copy button):
 
-`http://127.0.0.1:8990/login`
+   `http://127.0.0.1:8990/login`
 
-6. Provide the resulting Client ID to SpotibarX, and authenticate against Spotify
-7. Select SpotibarX when presented with a choice of devices
-8. Pin to the taskbar
+5. Paste your application's Client ID (not its Client Secret) and choose Connect Spotify. Authorize in your default browser.
+6. In Spotify, choose the SpotibarX device on the same local network. SpotibarX confirms the playback connection before reporting setup complete.
+
+Already configured? SpotibarX continues using your existing saved credentials. Open Settings → Account → Spotify setup to repair or change the configuration.
 
 Note: Soloist must be obtained separately, and the associated executable is unsigned. Updates should be obtained via GitHub Releases.
 

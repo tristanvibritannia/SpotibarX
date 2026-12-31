@@ -228,7 +228,14 @@ fn exit(child:&Child,phase:&str,code:u32)->String{
 pub fn initial_needed()->bool{configuration_needed(false)}
 pub fn configuration_needed(force:bool)->bool{
     #[cfg(debug_assertions)]
-    if matches!(crate::store::profile_suffix().as_str(), "-e2e" | "-e2ebrowser" | "-e2ekeys" | "-e2esearch" | "-ciprobe"){return false}
+    if matches!(crate::store::profile_suffix().as_str(), "-e2e" | "-e2ebrowser" | "-e2ekeys" | "-e2esearch" | "-ciprobe"){
+        // Only the isolated browser fixture may explicitly exercise the real native
+        // wizard; its playback remains on the fake Soloist socket.
+        return crate::store::profile_suffix()=="-e2ebrowser" &&
+            crate::transport::fixture().is_some() &&
+            std::env::var_os("SPOTIBARX_TEST_NATIVE_SETUP").is_some() &&
+            crate::store::refresh_token().is_none()
+    }
     force || crate::auth::valid_client_id(&crate::store::client_id()).is_none() || !Path::new(&crate::store::soloist_path()).is_file()
 }
 pub fn configure_initial(stage:impl Fn(&str))->Result<(),String>{

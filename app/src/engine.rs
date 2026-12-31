@@ -357,7 +357,7 @@ fn run(out:Out,rx:Receiver<Input>,tx:SyncSender<Input>,mut force:bool){
             },
             "browse"=>background.queue(&mut api,Work::Browse,m),
             "trackCover"=>background.queue(&mut api,Work::TrackDetails,m),
-            "authUrl"=>if let Some(url)=api.authorize(&text(&m,"client")){out.post(format!(r#"{{"t":"authUrl","url":{}}}"#,js(&url)))},
+            "authUrl"=>if let Some(url)=api.authorize(&text(&m,"client")){out.post(format!(r#"{{"t":"authUrl","url":{}}}"#,js(&url)))}else{auth::cancel();out.status("signedOut","Could not prepare Spotify sign-in. Check the Client ID and try again.")},
             "code"=>{
                 if api.pending.is_none(){out.status("connecting","Checking your Spotify sign-in…");}
                 let fresh=api.pending.is_none();
@@ -381,7 +381,7 @@ fn run(out:Out,rx:Receiver<Input>,tx:SyncSender<Input>,mut force:bool){
                         out.post(Work::Recent.response(&api,&pending,Err(403)));
                     }else{out.post(r#"{"t":"added","ok":false}"#.into())}
                 }
-                else{out.status("signedOut",if text(&m,"error")=="access_denied"{"Sign-in was cancelled."}else{"Sign-in failed. Try again."})}
+                else{out.status("signedOut",if text(&m,"error")=="access_denied"{"Sign-in was cancelled."}else{"Sign-in failed. Check the Client ID and redirect URI, then try again."})}
             }
             "signOut"=>{out.status("signedOut","");break}
             "playlists"=>out.post(api.playlists(yes(&m,"force"))),

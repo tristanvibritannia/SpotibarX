@@ -178,8 +178,7 @@ impl Api{
     pub fn fresh_tracks(&mut self, id: &str) -> Option<String> {
         if !self.owns_cached_list(id) || self.snapshot.as_ref()?.dirty {return None}
         let (key,user)=self.row_binding()?;
-        let cache=RowCache::load(&crate::store::library_rows_path(),&key,&user);
-        let row=cache.get(id)?;
+        let row=RowCache::lookup(&crate::store::library_rows_path(),&key,&user,id)?;
         if (!row.complete && id!="liked") || library_cache::now().checked_sub(row.fetched)? >= library_cache::FRESH_FOR {return None}
         if id=="liked" {
             self.liked_uris=json::parse(&row.items)?.array().iter().map(|r|text(r,"uri")).collect();
@@ -189,8 +188,7 @@ impl Api{
     pub fn cached_tracks(&self,id:&str,status:u32)->Option<String>{
         if !(status==0 || status==429 || (500..600).contains(&status)) || !self.owns_cached_list(id){return None}
         let (key,user)=self.row_binding()?;
-        let cache=RowCache::load(&crate::store::library_rows_path(),&key,&user);
-        let row=cache.get(id)?;
+        let row=RowCache::lookup(&crate::store::library_rows_path(),&key,&user,id)?;
         let kind=if id==RECENT_ID {"recent"}else{"tracks"};
         Some(format!(r#"{{"t":{},"id":{},"offset":0,"readable":true,"more":false,"items":{},"msg":{}}}"#,
             js(kind),js(id),row.items,js(&if status==429 {format!("{} · {}",self.tracks_error(id,status),row.label())} else {row.label()})))

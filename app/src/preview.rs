@@ -136,7 +136,7 @@ fn cover(c1: u32, c2: u32) -> Img {
 const LIKED_URI: &str = "spotify:user:sample:collection";
 
 fn sample_ui() -> Ui {
-    let mut ui = Ui::new(0.6, Flags { startup: true, keys: true, theme: 0, band_text: true, song_covers: true, band_scroll: true, motion: true, ..Default::default() }, true);
+    let mut ui = Ui::new(0.6, Flags { startup: true, keys: true, theme: 0, band_text: true, band_options: [false, true, true, false, false, false], song_covers: true, band_scroll: true, motion: true, ..Default::default() }, true);
     ui.status = Status::Ready;
     ui.scale = scale();
     ui.viewport = crate::panel::HEIGHT;
@@ -471,7 +471,7 @@ type WidgetState<'a> = (Playing, Option<&'a crate::store::LastPlayed>, bool, Opt
 
 /// The widget in each state, side by side on a strip of taskbar.
 fn widgets(g: &Gfx, dir: &Path, light: bool, h: f32, progress: bool) -> Result<()> {
-    let cell = band::width(band::Mode::Song, true, h) + 16.0;
+    let cell = band::width(band::Mode::Song, band::Style::default(), h) + 16.0;
     const N: usize = 15;
     let bar = if light { Rgb(0xF3F3F3) } else { Rgb(0x202020) };
     let theme = if light { "light" } else { "dark" };
@@ -506,18 +506,48 @@ fn widgets(g: &Gfx, dir: &Path, light: bool, h: f32, progress: bool) -> Result<(
             (Playing { name: "A particularly long song title for checking the scroll clipping".into(), ..playing(false) }, None, false, None, false, false, true),
         ];
         for (i, (now, last, signed_out, hover, pressed, dragging, text)) in states.iter().enumerate() {
-            let style = band::Style { light, text: *text, progress, scroll: true };
+            let style = band::Style { light, text: *text, artist: *text, progress, ..band::Style::default() };
             let shown = band::shown(now, *last, *signed_out);
             let mut fills = crate::motion::Fills::default();
             fills.step(Instant::now(), *hover, *pressed, false);
             let chip_fill = if hover.is_none() { 0.0 } else if *pressed && *hover == Some(band::Hit::Open) { 1.6 } else { 1.0 };
             let look = band::Look { style, mode: shown.mode, liked: shown.liked, fills, chip_fill, dragging: *dragging };
-            let w = band::width(shown.mode, *text, h);
+            let w = band::width(shown.mode, style, h);
             unsafe { p.rt.SetTransform(&Matrix3x2::translation(8.0 + i as f32 * cell, 0.0)) };
-            let title = band::display_title(&shown.title, &shown.sub, h < 36.0 && shown.mode == band::Mode::Song);
+            let title = style.display_title(&shown, h < 36.0);
             let line = if i >= 13 { g.line(&title.encode_utf16().collect::<Vec<_>>(), gfx::Font::Label, 15.0) } else { None };
             let frame = line.as_ref().map(|l| (l, if i == 13 { 0.0 } else { 60.0 }));
             band::paint(p, &look, now, bmp.as_ref().filter(|_| !shown.liked), &title, &shown.sub, w, h, frame);
+        }
+        unsafe { p.rt.SetTransform(&Matrix3x2::identity()) };
+    })
+}
+
+/// The new taskbar preferences, using the same painting and geometry as the live widget.
+fn custom_widgets(g: &Gfx, dir: &Path, light: bool, h: f32) -> Result<()> {
+    let styles = [
+        band::Style { light, compact: true, ..band::Style::default() },
+        band::Style { light, artwork: false, artist: false, progress: true, ..band::Style::default() },
+        band::Style { light, text: false, artwork: false, ..band::Style::default() },
+        band::Style { light, shuffle: true, repeat: true, volume: true, muted: true, ..band::Style::default() },
+        band::Style { light, text: false, artist: false, artwork: false, progress: true, ..band::Style::default() },
+    ].map(band::Style::effective);
+    let cell = 360.0;
+    let path = dir.join(format!("widget-custom-{}-{}.png", if light { "light" } else { "dark" }, h as u32));
+    let img = cover(0x3B4A7A, 0xE0A458);
+    save(g, cell * styles.len() as f32, h, &path, |p| {
+        p.fill(gfx::rect(0.0, 0.0, cell * styles.len() as f32, h), 0.0,
+            if light { Rgb(0xF3F3F3) } else { Rgb(0x202020) }, 1.0);
+        let bmp = gfx::bitmap(p.rt, img.size, &img.px);
+        let now = Playing { shuffle: true, repeat: 2, ..playing(false) };
+        let shown = band::shown(&now, None, false);
+        for (i, style) in styles.into_iter().enumerate() {
+            let w = band::width(shown.mode, style, h);
+            let look = band::Look { style, mode: shown.mode, liked: false, fills: Default::default(),
+                chip_fill: 1.0, dragging: false };
+            let title = style.display_title(&shown, h < 36.0);
+            unsafe { p.rt.SetTransform(&Matrix3x2::translation(i as f32 * cell + 8.0, 0.0)) };
+            band::paint(p, &look, &now, bmp.as_ref(), &title, &shown.sub, w, h, None);
         }
         unsafe { p.rt.SetTransform(&Matrix3x2::identity()) };
     })
@@ -710,6 +740,7 @@ pub fn run(dir: Option<&String>) {
         for h in [28.0, 32.0, 36.0, 40.0, 44.0, 48.0] {
             for progress in [false, true] {
                 results.push(widgets(&g, &dir, !dark, h, progress));
+                if !progress { results.push(custom_widgets(&g, &dir, !dark, h)); }
             }
         }
         // The hardest desktops to read the glass over.
@@ -878,7 +909,7 @@ pub fn run(dir: Option<&String>) {
     results.push(flyout(&g, &dir, "amoled-playing", true, |ui| { ui.now = playing(false); ui.flags.theme = 3; }));
     // Review the conditional controls together, using synthetic debug data only.
     for (theme,dark,label) in [(1,false,"light"),(2,true,"dark"),(3,true,"amoled")] {
-        for (section,name) in [(Section::General,"general"),(Section::Appearance,"appearance"),(Section::Account,"account")] {
+        for (section,name) in [(Section::General,"general"),(Section::Appearance,"appearance"),(Section::Account,"account"),(Section::Taskbar,"taskbar")] {
             results.push(flyout(&g,&dir,&format!("redesign-settings-{name}-{label}"),dark,|ui|{
                 ui.flags.theme=theme;
                 ui.view=View::Settings;

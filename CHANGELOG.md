@@ -2,7 +2,13 @@ Release History
 
 Detailed information about the features and functionality included in previous releases (newest first)
 
-[3.3.0] - Unreleased
+[3.4.0] - Unreleased
+
+Decoded artwork passes directly to the native UI, avoiding Base64 conversion and JSON parsing. Reading a cached playlist validates the requested rows without rebuilding unrelated lists, preserving account binding, expiry and cache limits.
+
+Settings now includes a Taskbar section. Compact mode shows a small open-player button with previous, play/pause and next during playback. Individual artwork, title, artist, scrolling, progress, shuffle, repeat and volume/mute preferences are saved independently and restored when compact mode is turned off.
+
+[3.3.0] - 2027-01-01
 
 A native guided Spotify setup separates executable selection, secure Soloist key setup and Web API configuration. Each step explains failures and supports going back without starting over. A completed native configuration opens Spotify authorization directly, reports pairing separately, and displays completion only after the playback connection is confirmed. Existing installations continue using their saved configuration.
 

@@ -493,3 +493,45 @@ test('title pixels scroll with Windows animations disabled, and stop when Scroll
   await sleep(2400);
   assert.equal(await frame(), stopped, 'the title remains still when its switch is off');
 });
+
+test('compact mode shrinks the playing widget and restores custom controls; playback stays connected', async () => {
+  const app = await t.start({ signedIn: true, settings: { BandShuffle: 1, BandRepeat: 1, BandVolume: 1 } });
+  await app.waitFor('Playlist 1, 5 songs');
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await waitPlayback(p => !p.paused, 'playback to start');
+  const names = async () => (await app.bandControls()).map(c => c.name);
+  await until(async () => (await names()).includes('Shuffle off'), 'custom taskbar controls');
+  const full = width(await app.placed());
+  await app.bandPress('Shuffle off');
+  await waitPlayback(p => p.shuffle, 'shuffle enabled from the taskbar');
+  await app.bandPress('Shuffle on');
+  await waitPlayback(p => !p.shuffle, 'shuffle disabled from the taskbar');
+  await app.bandPress('Repeat off');
+  await waitPlayback(p => p.repeat === 'context', 'repeat enabled from the taskbar');
+  await app.bandPress('Mute');
+  await until(() => t.fake.commands.some(c => c.command === 'set_volume' && c.volume === 0), 'mute reached Soloist');
+  await app.bandPress('Unmute');
+  await until(() => t.fake.commands.filter(c => c.command === 'set_volume').at(-1)?.volume > 0, 'volume restored');
+  await app.press('Back');
+  await app.press('Settings');
+  await app.press('Taskbar');
+  await app.press('Compact mode');
+  await until(async () => {
+    const controls = await names();
+    return controls.length === 4 && controls.includes('Pause') && width(await app.placed()) < full;
+  }, 'compact controls and reduced width');
+  const compact = width(await app.placed());
+  await app.hide();
+  await app.clickBand(TOGGLE);
+  await waitPlayback(p => p.paused, 'compact play/pause reached Spotify');
+  await app.clickBand(NEXT);
+  await waitPlayback(p => p.index !== 0, 'compact next reached Spotify');
+  if (!await app.control('Taskbar')) await app.press('Settings');
+  await app.press('Taskbar');
+  await app.press('Compact mode');
+  await until(async () => (await names()).some(n => /^Shuffle /.test(n)) && width(await app.placed()) > compact,
+    'custom controls restored');
+  await app.press('Artwork');
+  await until(async () => width(await app.placed()) < full, 'artwork hidden and width reduced');
+});

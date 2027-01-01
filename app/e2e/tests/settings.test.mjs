@@ -230,3 +230,35 @@ test('sidebar sections expose their own settings and keyboard access to the othe
   await app.press('Back');
   assert.ok(await app.control('Startup'));
 });
+
+test('taskbar switches preserve separate choices, including compact mode, after restart', async () => {
+  let app = await t.start({ settings: { BandText: 0 } });
+  await app.press('Settings');
+  await app.press('Taskbar');
+  assert.equal(await checked(app, 'Artist'), false, 'migrate the previous hidden title and artist');
+  assert.equal(await checked(app, 'Artwork'), true);
+  assert.equal(await checked(app, 'Compact mode'), false);
+  for (const [name, key, value] of [
+    ['Song title', 'BandText', 1], ['Artwork','BandArtwork',0], ['Artist','BandArtist',1],
+    ['Shuffle button','BandShuffle',1], ['Repeat button','BandRepeat',1],
+    ['Volume / mute','BandVolume',1], ['Compact mode','BandCompact',1],
+    ['Progress line','BandProgress',1],
+  ]) {
+    const c = await app.waitFor(name);
+    assert.equal(c.role, ROLE.check);
+    await app.press(name);
+    await saved(key, value);
+    assert.equal(await checked(app, name), Boolean(value));
+  }
+  app = await t.restart();
+  await app.press('Settings');
+  await app.press('Taskbar');
+  for (const name of ['Compact mode','Song title','Artist','Shuffle button','Repeat button','Volume / mute','Progress line']) {
+    assert.equal(await checked(app, name), true, name + ' persisted');
+  }
+  assert.equal(await checked(app, 'Artwork'), false);
+  await app.press('Compact mode');
+  await saved('BandCompact', 0);
+  assert.equal(await checked(app, 'Shuffle button'), true, 'compact mode preserves the custom layout');
+  assert.equal(await checked(app, 'Artwork'), false);
+});

@@ -21,8 +21,13 @@ pub fn player_art(images: &[crate::Value]) -> Option<&str> {
     }).max_by_key(|&(side, _)| side).map(|(_, url)| url)
 }
 
+/// Validate the side before computing the byte count of a square 32-bit bitmap.
+pub fn pixel_bytes(size: u32) -> Option<usize> {
+    (1..=panel::COVER_MAX).contains(&size).then(|| size as usize * size as usize * 4)
+}
+
 pub fn load(url:&str,size:u32)->Option<Vec<u8>>{
-    if !(1..=panel::COVER_MAX).contains(&size){return None}
+    let len = pixel_bytes(size)?;
     let (host,path)=source(url)?;
     let (200,bytes,_)=transport::http(host,&format!("/{path}"),"GET","","") ? else{return None};
     if bytes.is_empty() || bytes.len()>4*1024*1024{return None}
@@ -41,7 +46,7 @@ pub fn load(url:&str,size:u32)->Option<Vec<u8>>{
         scale.Initialize(&clip,size,size,WICBitmapInterpolationModeFant).ok()?;
         let pixels=f.CreateFormatConverter().ok()?;
         pixels.Initialize(&scale,&GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,None,0.0,WICBitmapPaletteTypeCustom).ok()?;
-        let mut out=vec![0;size.checked_mul(size)?.checked_mul(4)? as usize];
+        let mut out=vec![0;len];
         pixels.CopyPixels(std::ptr::null(),size*4,&mut out).ok()?;
         Some(out)
     }

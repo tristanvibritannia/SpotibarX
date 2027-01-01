@@ -25,6 +25,8 @@ mod json;
 mod keys;
 mod motion;
 mod panel;
+#[cfg(test)]
+mod perf_tests;
 #[cfg(debug_assertions)]
 mod preview;
 mod shortcuts;
@@ -1648,11 +1650,22 @@ fn band_shows(app: &App) -> band::Shown {
 
 /// A press on one of the widget's controls.
 fn band_act(app: &mut App, hit: band::Hit) {
+    if !app.band.as_ref().is_some_and(|b| b.has_hit(hit)) { return; }
     match hit {
         band::Hit::Toggle => act(app, Act::Toggle),
         band::Hit::Prev => act(app, Act::Prev),
         band::Hit::Next => act(app, Act::Next),
         band::Hit::Resume => resume_last(app),
+        band::Hit::Shuffle => act(app, Act::Shuffle),
+        band::Hit::Repeat => act(app, Act::Repeat),
+        band::Hit::Volume => {
+            if app.ui.volume <= 0.001 && app.ui.muted_from.is_none() {
+                set_volume(app, 0.05);
+                save_volume(app);
+            } else {
+                act(app, Act::Mute);
+            }
+        }
         band::Hit::Open => {
             let r = app.band.as_ref().map(|b| b.screen_rect()).unwrap_or_default();
             app.anchor_at = Some(POINT { x: (r.left + r.right) / 2, y: r.top });
@@ -1678,10 +1691,10 @@ fn sync_band(app: &mut App) {
     }
     let shown = band_shows(app);
     let px = (COVER_DIP * app.band.as_ref().map_or(1.0, |b| b.scale())).ceil() as u32;
-    app.ui.request_cover_priority(&shown.img, px, true);
+    let style = app.ui.flags.band_style(app.taskbar_light, app.ui.volume <= 0.001);
+    if style.artwork { app.ui.request_cover_priority(&shown.img, px, true); }
     let cover = app.ui.images.get(&shown.img).filter(|i| !i.px.is_empty()).map(|i| (i.size, i.px.as_slice()));
     if let Some(b) = app.band.as_mut() {
-        let style = band::Style { light: app.taskbar_light, text: app.ui.flags.band_text, progress: app.ui.flags.band_progress, scroll: app.ui.flags.band_scroll };
         b.update(&app.gfx, &app.ui.now, &shown, cover, style);
     }
     // The widget is placed once the taskbar's buttons are known (so it never covers them). If
@@ -1694,7 +1707,8 @@ fn sync_band(app: &mut App) {
 
 fn sync_band_timer(app: &mut App) {
     // Only the optional taskbar progress line needs a once-a-second redraw.
-    let tick = app.ui.flags.band_progress && app.ui.flags.band_text
+    let style = app.ui.flags.band_style(app.taskbar_light, app.ui.volume <= 0.001);
+    let tick = style.progress
         && app.ui.now.active && !app.ui.now.paused && app.ui.now.dur_ms > 0.0
         && app.band.as_ref().is_some_and(|b| b.on_screen());
     if tick != app.band_timer {
@@ -1714,7 +1728,7 @@ fn redraw_band(app: &mut App) {
     let shown = band_shows(app);
     let cover = app.ui.images.get(&shown.img).filter(|i| !i.px.is_empty()).map(|i| (i.size, i.px.as_slice()));
     if let Some(b) = app.band.as_mut() {
-        let style = band::Style { light: app.taskbar_light, text: app.ui.flags.band_text, progress: app.ui.flags.band_progress, scroll: app.ui.flags.band_scroll };
+        let style = app.ui.flags.band_style(app.taskbar_light, app.ui.volume <= 0.001);
         b.redraw(&app.gfx, &app.ui.now, &shown, cover, style);
     }
 }
@@ -1830,6 +1844,7 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     a.ui.volume=v;
                     if v>0.001 {a.ui.muted_from=None;}
                     invalidate(a.panel);
+                    if a.ui.flags.band_style(a.taskbar_light, v <= 0.001).volume { redraw_band(a); }
                     // A trailing edge debounce combines a wheel burst into one local socket message.
                     if SetTimer(Some(a.main),T_WHEEL_VOLUME,120,None)==0 {flush_volume(a);}
                 });
@@ -1966,14 +1981,38 @@ fn cover_failed(app: &mut App, url: &str) {
 
 fn flush_images(app: &mut App) {
     for (url, size, urgent) in std::mem::take(&mut app.ui.want) {
-        if !engine::request_image(&url, size, urgent) {
+        if let Err(url) = engine::request_image(url, size, urgent) {
             cover_failed(app, &url);
         }
     }
     if app.ui.images.len() > COVERS_KEPT { tidy_art(app); }
 }
 
-// ---- Messages from the player page ------------------------------------------------------------
+/// Ignore evicted covers and late thumbnails that would replace a sharper image.
+fn on_cover(app: &mut App, key: &str, size: u32, pixels: Vec<u8>) {
+    let Some(img) = app.ui.images.get_mut(key) else { return };
+    if covers::pixel_bytes(size) != Some(pixels.len()) {
+        if img.px.is_empty() {
+            cover_failed(app, key);
+            invalidate(app.panel);
+        }
+        return;
+    }
+    if !img.px.is_empty() && img.size > size { return; }
+    img.size = size;
+    img.px = pixels;
+    img.bmp = None;
+    img.failed = None;
+    invalidate(app.panel);
+    if app.ui.images.len() > COVERS_KEPT || app.ui.images.values().map(|i| i.px.len()).sum::<usize>() > 4 * 1024 * 1024 {
+        tidy_art(app);
+    }
+    if key == band_shows(app).img {
+        sync_band(app);
+    }
+}
+
+// ---- Messages from the player ---------------------------------------------------------------
 
 /// A song as the page sends it.
 fn track(v: &Value) -> Track {
@@ -2477,31 +2516,15 @@ fn on_engine(app: &mut App, raw: &str) {
             toast(app, text(&v, "msg"));
             log_line(PLAYBACK_LOG, "Soloist reported a playback failure.");
         }
+        // The debug fixture can inject malformed JSON images to exercise the same bounds.
+        #[cfg(debug_assertions)]
         "image" => {
             let key = text(&v, "key");
-            // Spotify's script shares the page, so the size is checked before anything is worked out from it.
-            let size = v.get("size").and_then(Value::u64).filter(|s| *s <= panel::COVER_MAX as u64).unwrap_or(0) as u32;
-            let px = v.get("px").and_then(Value::str).filter(|s| size > 0 && s.len() <= ((size * size * 4) as usize).div_ceil(3) * 4).and_then(encoding::base64).unwrap_or_default();
-            if let Some(img) = app.ui.images.get_mut(&key) {
-                if size > 0 && px.len() == (size * size * 4) as usize {
-                    if !img.px.is_empty() && img.size > size { return; }
-                    img.size = size;
-                    img.px = px;
-                    img.bmp = None;
-                    img.failed = None;
-                    invalidate(app.panel);
-                    if app.ui.images.len() > COVERS_KEPT || app.ui.images.values().map(|i|i.px.len()).sum::<usize>() > 4 * 1024 * 1024 {
-                        tidy_art(app);
-                    }
-                    if key == band_shows(app).img {
-                        sync_band(app);
-                    }
-                } else if img.px.is_empty() {
-                    // No user input or progress redraw is needed to retry once.
-                    cover_failed(app, &key);
-                    invalidate(app.panel);
-                }
-            }
+            let size = v.get("size").and_then(Value::u64).and_then(|s| u32::try_from(s).ok()).unwrap_or(0);
+            let px = covers::pixel_bytes(size).and_then(|len| {
+                v.get("px")?.str().filter(|s| s.len() <= len.div_ceil(3) * 4).and_then(encoding::base64)
+            });
+            on_cover(app, &key, size, px.unwrap_or_default());
         }
         "log" => debug_log(&text(&v, "msg")),
         "engineFailed" => {
@@ -3005,6 +3028,13 @@ fn act(app: &mut App, a: Act) {
         Act::BandText => {
             app.ui.flags.band_text = !app.ui.flags.band_text;
             store::set_u32("BandText", app.ui.flags.band_text as u32);
+            // Preserve the migrated choice when the new title and artist switches diverge.
+            store::set_u32("BandArtist", app.ui.flags.band_option(panel::BandOption::Artist) as u32);
+        }
+        Act::BandOption(option) => {
+            let value = !app.ui.flags.band_option(option);
+            app.ui.flags.band_options[option as usize] = value;
+            store::set_u32(option.key(), value as u32);
         }
         Act::BandScroll => {
             app.ui.flags.band_scroll = !app.ui.flags.band_scroll;
@@ -3164,6 +3194,7 @@ fn set_volume(app: &mut App, v: f32) {
     }
     engine::send(format!("{{\"t\":\"volume\",\"v\":{v}}}"));
     invalidate(app.panel);
+    if app.ui.flags.band_style(app.taskbar_light, v <= 0.001).volume { redraw_band(app); }
 }
 
 /// The flyout's keys. Tab and Shift+Tab move between the controls, Up and Down between the rows
@@ -3486,8 +3517,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 LRESULT(0)
             }
             WM_ENGINE => {
-                while let Some(m) = engine::next_message() {
-                    with(|a| on_engine(a, &m));
+                while let Some(event) = engine::next_message() {
+                    with(|a| match event {
+                        engine::Event::Message(raw) => on_engine(a, &raw),
+                        engine::Event::Cover { url, size, pixels } => on_cover(a, &url, size, pixels),
+                    });
                 }
                 LRESULT(0)
             }
@@ -4209,6 +4243,14 @@ fn main() {
             keys: store::get_u32("MediaKeys", 1) != 0,
             theme: store::theme(),
             band_text: store::get_u32("BandText", 1) != 0,
+            band_options: panel::BandOption::ALL.map(|option| {
+                let default = match option {
+                    panel::BandOption::Artwork => 1,
+                    panel::BandOption::Artist => store::get_u32("BandText", 1),
+                    _ => 0,
+                };
+                store::get_u32(option.key(), default) != 0
+            }),
             band_scroll: store::get_u32("BandScroll", 1) != 0,
             band_progress: store::get_u32("BandProgress", 0) != 0,
             song_covers: store::get_u32("SongCovers", 0) != 0,

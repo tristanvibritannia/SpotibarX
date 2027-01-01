@@ -68,10 +68,13 @@ pub enum Hit {
     Next,
     /// Starts the last playlist again (when nothing is playing).
     Resume,
+    Shuffle,
+    Repeat,
+    Volume,
 }
 
 impl Hit {
-    pub const ALL: [Hit; 5] = [Hit::Open, Hit::Prev, Hit::Toggle, Hit::Next, Hit::Resume];
+    pub const ALL: [Hit; 8] = [Hit::Open, Hit::Prev, Hit::Toggle, Hit::Next, Hit::Resume, Hit::Shuffle, Hit::Repeat, Hit::Volume];
 
     /// Its id for screen readers.
     pub fn child_id(self) -> i32 {
@@ -144,26 +147,49 @@ impl Layout {
         }
     }
 
-    fn resume_button(self, cw: f32) -> f32 {
-        cw - PAD - self.btn
-    }
-
-    fn buttons(self, cw: f32) -> [(Hit, f32); 3] {
-        let next = self.resume_button(cw);
-        [(Hit::Prev, next - self.btn * 2.0), (Hit::Toggle, next - self.btn), (Hit::Next, next)]
-    }
-
-    fn title_rect(self, w: f32, h: f32, progress: bool) -> D2D_RECT_F {
-        let cw = w - MARGIN * 2.0;
-        let tx = MARGIN + PAD + self.art + self.gap;
-        let tw = (MARGIN + self.buttons(cw)[0].1 - self.gap - tx).max(0.0);
-        let cy = ((h - self.chip_h) / 2.0).round() + self.chip_h / 2.0;
-        if self.compact {
-            rect(tx, cy - 7.5 - if progress { 2.0 } else { 0.0 }, tw, 15.0)
-        } else {
-            rect(tx, cy - if progress { 15.5 } else { 14.5 }, tw, 15.0)
+    fn actions(mode: Mode, style: Style) -> [Option<Hit>; 6] {
+        match mode {
+            Mode::Song => [
+                style.shuffle.then_some(Hit::Shuffle), style.repeat.then_some(Hit::Repeat),
+                style.volume.then_some(Hit::Volume), Some(Hit::Prev), Some(Hit::Toggle), Some(Hit::Next),
+            ],
+            Mode::Resume => [None, None, None, None, None, Some(Hit::Resume)],
+            Mode::Idle => [None; 6],
         }
     }
+
+    fn buttons(self, cw: f32, mode: Mode, style: Style) -> impl Iterator<Item = (Hit, f32)> {
+        let actions = Self::actions(mode, style);
+        let count = actions.iter().flatten().count() as f32;
+        let first = cw - PAD - count * self.btn;
+        actions.into_iter().flatten().enumerate().map(move |(i, hit)| (hit, first + i as f32 * self.btn))
+    }
+
+    // The open-player target is always present. With no artwork or text, it is a small note.
+    fn leading(self, mode: Mode, style: Style) -> f32 {
+        if mode == Mode::Idle || style.artwork { self.art }
+        else if !style.has_text(mode) { self.btn }
+        else { 0.0 }
+    }
+
+    fn text_left(self, mode: Mode, style: Style) -> f32 {
+        let leading = self.leading(mode, style);
+        MARGIN + PAD + if leading > 0.0 { leading + self.gap } else { 0.0 }
+    }
+
+    fn title_rect(self, w: f32, h: f32, style: Style) -> D2D_RECT_F {
+        let cw = w - MARGIN * 2.0;
+        let tx = self.text_left(Mode::Song, style);
+        let first = self.buttons(cw, Mode::Song, style).next().map_or(cw, |(_, x)| x);
+        let tw = (MARGIN + first - self.gap - tx).max(0.0);
+        let cy = ((h - self.chip_h) / 2.0).round() + self.chip_h / 2.0;
+        if self.compact || !(style.text && style.artist) {
+            rect(tx, cy - 7.5 - if style.progress { 2.0 } else { 0.0 }, tw, 15.0)
+        } else {
+            rect(tx, cy - if style.progress { 15.5 } else { 14.5 }, tw, 15.0)
+        }
+    }
+
 }
 
 /// The title's two-second pauses use single delayed frames, not the motion rate.
@@ -292,6 +318,7 @@ pub struct Band {
     metrics: Option<TrayMetrics>,
     /// What the last drawing showed (and so which buttons it has).
     mode: Mode,
+    style: Style,
     liked: bool,
     press: Option<(POINT, i32, Hit)>,
     pub dragging: bool,
@@ -400,6 +427,7 @@ impl Band {
                 last_on_screen: false,
                 metrics: None,
                 mode: Mode::Idle,
+                style: Style::default(),
                 liked: false,
                 press: None,
                 dragging: false,
@@ -736,8 +764,10 @@ impl Band {
         let h = (tray.bottom - tray.top).max(1);
         // A fixed width for each mode, so the widget keeps its place as songs change.
         self.mode = shown.mode;
+        let style = style.effective();
+        self.style = style;
         self.liked = shown.liked;
-        let w_dip = width(self.mode, style.text, h as f32 / s);
+        let w_dip = width(self.mode, style, h as f32 / s);
         let w = (w_dip * s).round() as i32;
         if self.want.is_none() {
             // Not dragged yet: as far right as it fits, which is just left of the notification
@@ -925,19 +955,19 @@ impl Band {
             Mode::Idle => format!("SpotibarX, {}", shown.title),
         };
         let mut all = vec![(Hit::Open, open, 0.0)];
-        match self.mode {
-            Mode::Song => all.extend(layout.buttons(cw).map(|(hit, left)| {
-                let name = match hit {
-                    Hit::Prev => "Previous",
-                    Hit::Next => "Next",
-                    _ if now.paused => "Play",
-                    _ => "Pause",
-                };
-                (hit, name.to_string(), left)
-            })),
-            Mode::Resume => all.push((Hit::Resume, format!("Play {}", shown.title), layout.resume_button(cw))),
-            Mode::Idle => {}
-        }
+        all.extend(layout.buttons(cw, self.mode, self.style).map(|(hit, left)| {
+            let name = match hit {
+                Hit::Prev => "Previous".into(),
+                Hit::Next => "Next".into(),
+                Hit::Toggle => (if now.paused { "Play" } else { "Pause" }).into(),
+                Hit::Resume => format!("Play {}", shown.title),
+                Hit::Shuffle => format!("Shuffle {}", if now.shuffle { "on" } else { "off" }),
+                Hit::Repeat => format!("Repeat {}", ["off", "playlist", "song"][now.repeat.min(2) as usize]),
+                Hit::Volume => (if self.style.muted { "Unmute" } else { "Mute" }).into(),
+                Hit::Open => unreachable!(),
+            };
+            (hit, name, left)
+        }));
         let px = |x: f32| ((x + MARGIN) * self.scale).round() as i32;
         let ends: Vec<f32> = all.iter().skip(1).map(|c| c.2).chain([cw]).collect();
         all.into_iter().zip(ends).map(|((hit, name, left), end)| (hit, name, RECT { left: px(left), top: 0, right: px(end), bottom: self.size.1 })).collect()
@@ -948,21 +978,12 @@ impl Band {
         let cw = self.size.0 as f32 / self.scale - MARGIN * 2.0;
         let layout = Layout::new(self.size.1 as f32 / self.scale);
         let x = x as f32 / self.scale - MARGIN;
-        match self.mode {
-            Mode::Idle => return Hit::Open,
-            Mode::Resume => return if x < layout.resume_button(cw) { Hit::Open } else { Hit::Resume },
-            Mode::Song => {}
-        }
-        let [(_, prev), (_, toggle), (_, next)] = layout.buttons(cw);
-        if x < prev {
-            Hit::Open
-        } else if x < toggle {
-            Hit::Prev
-        } else if x < next {
-            Hit::Toggle
-        } else {
-            Hit::Next
-        }
+        layout.buttons(cw, self.mode, self.style).filter(|(_, left)| x >= *left)
+            .map(|(hit, _)| hit).last().unwrap_or(Hit::Open)
+    }
+
+    pub fn has_hit(&self, hit: Hit) -> bool {
+        hit == Hit::Open || Layout::actions(self.mode, self.style).contains(&Some(hit))
     }
 
     fn stop_hover(&mut self) {
@@ -1017,7 +1038,8 @@ impl Band {
             self.stop_hover();
             return;
         }
-        self.draw(g, now, shown, cover_px, style, self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
+        self.style = style.effective();
+        self.draw(g, now, shown, cover_px, self.style, self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1031,9 +1053,9 @@ impl Band {
         let moving = self.fills.step(at, hot, held, animate);
         let moving = self.chip_fill.step(at, if hot.is_none() { 0.0 } else if held && hot == Some(Hit::Open) { 1.6 } else { 1.0 }, animate) || moving;
         let layout = Layout::new(h);
-        let title = display_title(&shown.title, &shown.sub, layout.compact && self.mode == Mode::Song);
-        let scroll = self.marquee.step(g, &title, layout.title_rect(w, h, style.progress),
-            !dragging && style.scroll && style.text && self.mode == Mode::Song && now.active && !now.paused && self.on_screen(), at);
+        let title = style.display_title(shown, layout.compact);
+        let scroll = self.marquee.step(g, &title, layout.title_rect(w, h, style),
+            !dragging && style.scroll && style.has_text(Mode::Song) && self.mode == Mode::Song && now.active && !now.paused && self.on_screen(), at);
         let (pw, ph) = self.size;
         if self.surface.as_ref().is_none_or(|s| s.w != pw || s.h != ph) {
             self.surface = None;
@@ -1053,7 +1075,9 @@ impl Band {
             rt.BeginDraw();
             rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let url = &shown.img;
-            if !self.cover.as_ref().is_some_and(|(u, _)| u == url) {
+            if !style.artwork {
+                self.cover = None;
+            } else if !self.cover.as_ref().is_some_and(|(u, _)| u == url) {
                 self.cover = cover_px.and_then(|(size, px)| gfx::bitmap(rt, size, px)).map(|b| (url.clone(), b));
             }
             if let Ok(p) = Paint::new(rt, g) {
@@ -1174,8 +1198,49 @@ impl Band {
 pub struct Style {
     pub light: bool,
     pub text: bool,
+    pub artist: bool,
+    pub artwork: bool,
     pub progress: bool,
     pub scroll: bool,
+    pub compact: bool,
+    pub shuffle: bool,
+    pub repeat: bool,
+    pub volume: bool,
+    pub muted: bool,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self { light: false, text: true, artist: true, artwork: true, progress: false, scroll: true,
+            compact: false, shuffle: false, repeat: false, volume: false, muted: false }
+    }
+}
+
+impl Style {
+    pub fn effective(mut self) -> Self {
+        if self.compact {
+            self.text = false;
+            self.artist = false;
+            self.artwork = false;
+            self.progress = false;
+            self.scroll = false;
+            self.shuffle = false;
+            self.repeat = false;
+            self.volume = false;
+        }
+        self
+    }
+    pub fn has_text(self, mode: Mode) -> bool {
+        self.text || (mode == Mode::Song && self.artist)
+    }
+    pub fn display_title(self, shown: &Shown, small: bool) -> String {
+        if !self.has_text(shown.mode) { return String::new(); }
+        if shown.mode == Mode::Song {
+            if !self.text { return display_title(&shown.sub, "", false); }
+            return display_title(&shown.title, &shown.sub, small && self.artist);
+        }
+        display_title(&shown.title, "", false)
+    }
 }
 
 /// How the widget looks at the moment.
@@ -1191,15 +1256,20 @@ pub struct Look {
 
 /// The widget's width in layout units (the chip and the room for its shadow). Without `text` it
 /// is only the cover and its buttons.
-pub fn width(mode: Mode, text: bool, h: f32) -> f32 {
+pub fn width(mode: Mode, style: Style, h: f32) -> f32 {
+    let style = style.effective();
     let layout = Layout::new(h);
-    let chip = match (mode, text) {
-        (Mode::Song, true) => CHIP_SONG,
-        (Mode::Resume, true) => CHIP_RESUME,
-        (Mode::Idle, true) => CHIP_IDLE,
-        (Mode::Song, false) => PAD + layout.art + layout.gap + layout.btn * 3.0 + PAD,
-        (Mode::Resume, false) => PAD + layout.art + layout.gap + layout.btn + PAD,
-        (Mode::Idle, false) => PAD + layout.art + PAD,
+    let leading = layout.leading(mode, style);
+    let base = match mode { Mode::Song => CHIP_SONG, Mode::Resume => CHIP_RESUME, Mode::Idle => CHIP_IDLE };
+    let extra = if mode == Mode::Song {
+        (u8::from(style.shuffle) + u8::from(style.repeat) + u8::from(style.volume)) as f32 * layout.btn
+    } else { 0.0 };
+    let chip = if style.has_text(mode) {
+        base + extra - if leading == 0.0 { layout.art + layout.gap } else { 0.0 }
+    } else {
+        let buttons = Layout::actions(mode, style).iter().flatten().count() as f32;
+        PAD + leading + if buttons > 0.0 { layout.gap + buttons * layout.btn } else { 0.0 } + PAD
+            + if mode == Mode::Song && style.progress { 36.0 + layout.gap } else { 0.0 }
     };
     chip + MARGIN * 2.0
 }
@@ -1216,7 +1286,7 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
     let slot = if light { 0.10 } else { 0.12 };
     let layout = Layout::new(h);
     let ch = layout.chip_h;
-    let art_size = layout.art;
+    let art_size = layout.leading(look.mode, look.style);
     let btn = layout.btn;
     let glyph_size = if layout.compact { 13.0_f32.min(btn) } else { 16.0 };
     let (x0, y0) = (MARGIN, ((h - ch) / 2.0).round());
@@ -1241,8 +1311,8 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
     }
     let cy = y0 + ch / 2.0;
     let art = rect(x0 + PAD, cy - art_size / 2.0, art_size, art_size);
-    let text = look.style.text;
-    let tx = art.right + layout.gap;
+    let text = look.style.has_text(look.mode);
+    let tx = layout.text_left(look.mode, look.style);
     // A button's fill, stronger while it is pressed.
     let button_fill = |h| (if light { 0.06 } else { 0.10 }) * look.fills.value(h);
     let cb = |l: f32| rect(x0 + l, cy - btn / 2.0, btn, btn);
@@ -1255,16 +1325,18 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
         return;
     }
     // The cover (dimmed while a song is paused), or the note on a tile until it arrives.
-    match cover {
+    if look.style.artwork { match cover {
         Some(bmp) => p.image_a(bmp, art, 4.0, if look.mode == Mode::Song && now.paused { 0.6 } else { 1.0 }),
         None => {
             p.fill(art, 4.0, ink, slot);
             p.icon(if look.liked { Icon::Heart } else { Icon::Note }, art.left + art_size / 2.0, cy, glyph_size, dim_ink);
         }
+    }} else if !text {
+        p.icon(Icon::Note, art.left + art_size / 2.0, cy, glyph_size, dim_ink);
     }
     if look.mode == Mode::Resume {
         // The last playlist's name over "Last played", and a play button that starts it again.
-        let b = layout.resume_button(cw);
+        let b = layout.buttons(cw, look.mode, look.style).next().unwrap().1;
         if text {
             let tw = x0 + b - layout.gap - tx;
             if layout.compact {
@@ -1283,8 +1355,7 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
     }
     // Song and artist, in the cover's height: the title against its top, the artist below, and
     // the progress line along its bottom edge, under the text only.
-    let [(_, prev), (_, toggle), (_, next)] = layout.buttons(cw);
-    let title_rect = layout.title_rect(w, h, look.style.progress);
+    let title_rect = layout.title_rect(w, h, look.style);
     let tw = title_rect.right - title_rect.left;
     if text {
         if let Some((line, offset)) = title_frame {
@@ -1294,25 +1365,32 @@ pub fn paint(p: &Paint, look: &Look, now: &Playing, cover: Option<&ID2D1Bitmap>,
         } else {
             p.text(title, Font::Label, title_rect, ink, Align::Left, true);
         }
-        if !layout.compact {
+        if !layout.compact && look.style.text && look.style.artist {
             p.text_a(sub, Font::Tiny, rect(tx, cy + if look.style.progress { -1.0 } else { 0.5 }, tw, 14.0), ink, dim, Align::Left, true);
         }
     }
-    // Previous, play or pause, and next: always showing.
-    for (hit, left) in [(Hit::Prev, prev), (Hit::Toggle, toggle), (Hit::Next, next)] {
+    // Optional controls occupy the same cells used for hit-testing and accessibility.
+    for (hit, left) in layout.buttons(cw, look.mode, look.style) {
         let fill = button_fill(hit);
-        if fill > 0.0 {
-            p.fill(cb(left), 6.0, ink, fill);
-        }
+        if fill > 0.0 { p.fill(cb(left), 6.0, ink, fill); }
+        let (glyph, color, dot) = match hit {
+            Hit::Prev => (Icon::Prev, ink, false),
+            Hit::Toggle => (if now.paused { Icon::Play } else { Icon::Pause }, ink, false),
+            Hit::Next => (Icon::Next, ink, false),
+            Hit::Shuffle => (Icon::Shuffle, if now.shuffle { ink } else { dim_ink }, now.shuffle),
+            Hit::Repeat => (if now.repeat == 2 { Icon::RepeatOne } else { Icon::Repeat },
+                if now.repeat > 0 { ink } else { dim_ink }, now.repeat > 0),
+            Hit::Volume => (if look.style.muted { Icon::Mute } else { Icon::Volume }, ink, false),
+            _ => continue,
+        };
+        let x = x0 + left + btn / 2.0;
+        p.icon(glyph, x, cy, glyph_size, color);
+        if dot { p.fill(rect(x - 1.5, cy + glyph_size / 2.0 + 1.0, 3.0, 3.0), 1.5, ink, 1.0); }
     }
-    p.icon(Icon::Prev, x0 + prev + btn / 2.0, cy, glyph_size, ink);
-    let glyph = if now.paused { Icon::Play } else { Icon::Pause };
-    p.icon(glyph, x0 + toggle + btn / 2.0, cy, glyph_size, ink);
-    p.icon(Icon::Next, x0 + next + btn / 2.0, cy, glyph_size, ink);
     // Progress: a 2-unit line in the text colour (dim while paused).
-    if text && look.style.progress && tw > 0.0 && now.dur_ms > 0.0 {
+    if look.style.progress && tw > 0.0 && now.dur_ms > 0.0 {
         let frac = (now.position(Instant::now()) / now.dur_ms).clamp(0.0, 1.0) as f32;
-        let (lx, lw, ly) = (tx, tw, art.bottom - 2.0);
+        let (lx, lw, ly) = (tx, tw, if text { cy + layout.art / 2.0 - 2.0 } else { cy - 1.0 });
         p.fill(rect(lx, ly, lw, 2.0), 1.0, ink, slot);
         if now.paused {
             p.fill(rect(lx, ly, (lw * frac).clamp(0.0, lw), 2.0), 1.0, ink, dim);
@@ -1398,17 +1476,27 @@ mod position_tests {
             let l = Layout::new(h);
             assert!(l.art <= l.chip_h && l.btn <= l.chip_h && l.chip_h <= h);
             assert_eq!(l.compact, height < 36);
-            for text in [false, true] {
-                for mode in [Mode::Song, Mode::Resume, Mode::Idle] {
-                    let w = width(mode, text, h);
-                    let cw = w - MARGIN * 2.0;
-                    let first = match mode { Mode::Song => l.buttons(cw)[0].1, Mode::Resume => l.resume_button(cw), Mode::Idle => cw };
-                    assert!(first >= PAD + l.art);
-                    if mode == Mode::Song && text {
-                        for progress in [false, true] {
-                            let r = l.title_rect(w, h, progress);
-                            assert!(r.left >= MARGIN + PAD + l.art && r.right < MARGIN + first);
+            for mask in 0..128 {
+                let bit = |n: u32| mask & (1 << n) != 0;
+                let style = Style { text: bit(0), artist: bit(1), artwork: bit(2), progress: bit(3),
+                    shuffle: bit(4), repeat: bit(5), volume: bit(6), ..Style::default() };
+                for compact in [false, true] {
+                    let style = Style { compact, ..style }.effective();
+                    for mode in [Mode::Song, Mode::Resume, Mode::Idle] {
+                        let w = width(mode, style, h);
+                        let cw = w - MARGIN * 2.0;
+                        let buttons: Vec<_> = l.buttons(cw, mode, style).collect();
+                        let first = buttons.first().map_or(cw, |(_, x)| *x);
+                        assert!(first >= PAD + l.leading(mode, style));
+                        assert!(first > 0.0);
+                        if mode == Mode::Song && (style.has_text(mode) || style.progress) {
+                            let r = l.title_rect(w, h, style);
+                            assert!(r.left >= MARGIN + PAD + l.leading(mode, style) && r.right < MARGIN + first);
                             assert!(r.top >= 0.0 && r.bottom <= h && r.right > r.left);
+                        }
+                        if compact {
+                            assert!(!style.artwork && !style.has_text(mode) && !style.progress);
+                            assert_eq!(buttons.len(), match mode { Mode::Song => 3, Mode::Resume => 1, Mode::Idle => 0 });
                         }
                     }
                 }

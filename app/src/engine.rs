@@ -2,29 +2,60 @@
 use crate::{auth,covers,js,json,soloist,socket,spotify::{Api,num,yes},store,text,Value};
 use std::{cell::RefCell,collections::VecDeque,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering},mpsc::{self,SyncSender,Receiver,RecvTimeoutError}},thread,time::{Duration,Instant}};
 use windows::Win32::{Foundation::{HWND,LPARAM,WPARAM},UI::WindowsAndMessaging::PostMessageW};
-struct Engine{tx:SyncSender<Input>,rx:Receiver<String>,alive:Arc<AtomicBool>,art:SyncSender<Value>,urgent:SyncSender<Value>}
+
+// One bounded event queue preserves the order of player updates and decoded artwork.
+// The worker hands its pixel allocation directly to the UI.
+pub enum Event {
+    Message(String),
+    Cover { url: String, size: u32, pixels: Vec<u8> },
+}
+
+struct ImageRequest {
+    url: String,
+    size: u32,
+}
+
+struct Engine {
+    tx: SyncSender<Input>,
+    rx: Receiver<Event>,
+    alive: Arc<AtomicBool>,
+    art: SyncSender<ImageRequest>,
+    urgent: SyncSender<ImageRequest>,
+}
 thread_local!{static ENGINE:RefCell<Option<Engine>>=const{RefCell::new(None)};}
 #[derive(Clone)]
-struct Out{tx:SyncSender<String>,hwnd:usize,msg:u32,alive:Arc<AtomicBool>}
+struct Out{tx:SyncSender<Event>,hwnd:usize,msg:u32,alive:Arc<AtomicBool>}
 impl Out {
-    fn post(&self,s:String){
-        if self.alive.load(Ordering::Acquire) && s.len()<=4194304 && self.tx.send(s).is_ok(){
+    fn post(&self, s: String) {
+        if s.len() <= 4 * 1024 * 1024 {
+            self.emit(Event::Message(s));
+        }
+    }
+    fn emit(&self, event: Event) {
+        if self.alive.load(Ordering::Acquire) && self.tx.send(event).is_ok() {
             unsafe{let _=PostMessageW(Some(HWND(self.hwnd as *mut _)),self.msg,WPARAM(0),LPARAM(0));}
         }
     }
     fn status(&self,s:&str,msg:&str){self.post(format!(r#"{{"t":"status","s":{},"msg":{}}}"#,js(s),js(msg)))}
     fn error(&self,msg:&str){self.post(format!(r#"{{"t":"error","msg":{}}}"#,js(msg)))}
 }
-pub fn next_message()->Option<String>{ENGINE.with(|e|e.borrow().as_ref()?.rx.try_recv().ok())}
+pub fn next_message()->Option<Event>{ENGINE.with(|e|e.borrow().as_ref()?.rx.try_recv().ok())}
 pub fn ready()->bool{ENGINE.with(|e|e.borrow().is_some())}
 pub fn send(s:String){let _=try_send(s);}
 pub fn try_send(s:String)->bool{
     ENGINE.with(|e|e.borrow().as_ref().is_some_and(|e|e.tx.try_send(Input::User(s)).is_ok()))
 }
 pub fn set_ready(s:String){send(s)}
-pub fn request_image(url:&str,size:u32,urgent:bool)->bool{
-    let Some(m)=json::parse(&format!(r#"{{"key":{},"url":{},"size":{size}}}"#,js(url),js(url))) else{return false};
-    ENGINE.with(|e|e.borrow().as_ref().is_some_and(|e|if urgent{e.urgent.try_send(m).is_ok()}else{e.art.try_send(m).is_ok()}))
+/// On backpressure return the original key for the existing retry policy.
+pub fn request_image(url: String, size: u32, urgent: bool) -> Result<(), String> {
+    ENGINE.with(|engine| {
+        let slot = engine.borrow();
+        let Some(e) = slot.as_ref() else { return Err(url) };
+        let queue = if urgent { &e.urgent } else { &e.art };
+        queue.try_send(ImageRequest { url, size }).map_err(|err| match err {
+            mpsc::TrySendError::Full(req) | mpsc::TrySendError::Disconnected(req) => req.url,
+        })
+    })
 }
 pub fn stop(){
     if let Some(e)=ENGINE.take(){e.alive.store(false,Ordering::Release);let _=e.tx.try_send(Input::Stop);}
@@ -41,14 +72,13 @@ pub fn start(hwnd:HWND,msg:u32,force:bool){
     ENGINE.set(Some(Engine{tx:tx.clone(),rx,alive,art,urgent}));
     thread::spawn(move||run(out,commands,tx,force));
 }
-fn images(out:Out,rx:Receiver<Value>){
+fn images(out:Out,rx:Receiver<ImageRequest>){
     use windows::Win32::System::Com::*;
     unsafe{let _=CoInitializeEx(None,COINIT_MULTITHREADED);}
-    for m in rx{
+    for ImageRequest { url, size } in rx {
         if !out.alive.load(Ordering::Acquire){break}
-        let size=u32::try_from(num(&m,"size")).unwrap_or(0);
-        let pixels=covers::load(&text(&m,"url"),size).unwrap_or_default();
-        out.post(format!(r#"{{"t":"image","key":{},"size":{size},"px":{}}}"#,js(&text(&m,"key")),js(&auth::base64(&pixels))));
+        let pixels = covers::load(&url, size).unwrap_or_default();
+        out.emit(Event::Cover { url, size, pixels });
     }
     unsafe{CoUninitialize();}
 }

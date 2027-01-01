@@ -513,6 +513,7 @@ test('compact mode shrinks the playing widget and restores custom controls; play
   await until(() => t.fake.commands.some(c => c.command === 'set_volume' && c.volume === 0), 'mute reached Soloist');
   await app.bandPress('Unmute');
   await until(() => t.fake.commands.filter(c => c.command === 'set_volume').at(-1)?.volume > 0, 'volume restored');
+  await app.press('Back');
   await app.press('Settings');
   await app.press('Taskbar');
   await app.press('Compact mode');

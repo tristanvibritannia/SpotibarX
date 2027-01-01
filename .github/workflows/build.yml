@@ -331,6 +331,16 @@ jobs:
           $notes
           "@
           }
+          if ($version -eq '3.4.0') {
+            $notes = @"
+          - New compact mode in Settings → Taskbar, with essential playback controls and an open-player button.
+          - Customize artwork, song title, artist, scrolling, progress, shuffle, repeat and volume/mute. Compact mode preserves your choices.
+          - Faster native artwork handoff and selective cached playlist loading.
+          - Existing setup and playback functionality, native rendering and privacy are preserved. No new dependencies or background services.
+
+          $notes
+          "@
+          }
           $notes += "`n`nGitHub artifact attestation: verify with gh attestation verify SpotibarX.exe --repo $env:GITHUB_REPOSITORY"
           $notes += "`n`nSHA-256 (SpotibarX.exe): $hash"
           gh release create $tag dist/SpotibarX.exe dist/SpotibarX.exe.sha256 --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title $title --notes $notes --latest

@@ -230,7 +230,7 @@ jobs:
     if: >-
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
       ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
-       (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v2.0.0') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.0.0') || github.event.head_commit.message == 'Publish approved SpotibarX v3.1.0')))
+       (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v2.0.0') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.0.0') || github.event.head_commit.message == 'Publish approved SpotibarX v3.1.0' || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.3.0 — guided setup'))))
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
@@ -243,6 +243,17 @@ jobs:
         with:
           name: SpotibarX-exe
           path: dist
+      - name: Verify GitHub signature on the release commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $commit = gh api "repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_SHA" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check the release commit signature.' }
+          if ($commit.commit.verification.verified -ne $true -or $commit.commit.verification.reason -ne 'valid' -or $commit.commit.committer.name -ne 'GitHub') {
+            throw 'Release commit must carry a verified GitHub signature.'
+          }
+          Write-Host "Verified GitHub signature: $env:GITHUB_SHA"
       - name: Generate build provenance for the release executable
         uses: actions/attest@v4
         with:
@@ -261,6 +272,12 @@ jobs:
         run: |
           $version = (Get-Item dist/SpotibarX.exe).VersionInfo.ProductVersion
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid executable version.' }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $event = Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+            if ($event.head_commit.message.StartsWith('Publish approved SpotibarX v3.3.0 — guided setup') -and $version -ne '3.3.0') {
+              throw 'The approved v3.3.0 release must contain version 3.3.0.'
+            }
+          }
           $tag = "v$version"
           $title = "SpotibarX $version"
           # Preserve any previous release of the same version; never overwrite its artifact.
@@ -298,6 +315,15 @@ jobs:
           - Scroll over the taskbar player to adjust volume and assign shortcuts to seek back or forward 10 seconds.
           - Pause after the current song or set a custom sleep timer from 1 to 720 minutes.
           - Enjoy sharper cover art and smoother volume and timer controls that match AMOLED.
+
+          $notes
+          "@
+          }
+          if ($version -eq '3.3.0') {
+            $notes = @"
+          - New native guided setup for Spotify Soloist and the Spotify Web API, with clear validation and troubleshooting at each step.
+          - Direct browser authorization and pairing confirmation, without a duplicate Client ID form.
+          - Existing settings and playback functionality are preserved. No new runtime dependencies, telemetry or WebViews.
 
           $notes
           "@

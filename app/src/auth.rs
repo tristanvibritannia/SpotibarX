@@ -63,6 +63,8 @@ struct Session {
     state: Option<String>,
     /// What someone already signed in is asked to allow, when it isn't a sign-in.
     more: Option<More>,
+    /// The native wizard already collected the Client ID; send the browser straight to Spotify.
+    direct: bool,
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -117,8 +119,20 @@ pub fn begin(hwnd: HWND, msg: u32, client_id: &str) -> Option<String> {
             std::thread::spawn(move || serve(listener, h, msg));
         }
     }
-    *SESSION.lock().unwrap() = Some(Session { key: key.clone(), client_id: client_id.to_string(), url: None, state: None, more: None });
+    *SESSION.lock().unwrap() = Some(Session { key: key.clone(), client_id: client_id.to_string(), url: None, state: None, more: None, direct: false });
     Some(format!("http://{ADDR}/setup?k={key}"))
+}
+
+/// Begin the same protected loopback callback without showing the duplicate Client ID form.
+pub fn begin_direct(hwnd: HWND, msg: u32, client_id: &str) -> bool {
+    if valid_client_id(client_id).is_none() || begin(hwnd, msg, client_id).is_none() {
+        return false;
+    }
+    if let Some(s)=SESSION.lock().unwrap().as_mut() {
+        s.direct=true;
+        return true;
+    }
+    false
 }
 
 /// What someone already signed in is asked to allow as well.
@@ -143,14 +157,16 @@ pub fn begin_more(hwnd: HWND, msg: u32, client_id: &str, url: &str, more: More) 
 }
 
 /// The player page built the authorization URL: `/go` sends the browser there.
-pub fn provide_url(url: &str) {
+pub fn provide_url(url: &str) -> bool {
     let state = query(url.split_once('?').map_or("", |(_, q)| q), "state");
     let mut s = SESSION.lock().unwrap();
     if let Some(s) = s.as_mut() {
         s.state = Some(state).filter(|v| !v.is_empty());
         s.url = Some(url.to_string());
         URL_READY.notify_all();
+        return std::mem::take(&mut s.direct);
     }
+    false
 }
 
 fn post(h: usize, msg: u32, e: Event) {
@@ -275,7 +291,7 @@ fn handle(mut s: TcpStream, h: usize, msg: u32) -> bool {
                 Some(More::LikedSongs) if allowed => note_page("SpotibarX can show your liked songs", "They\u{2019}re in SpotibarX on the taskbar. You can close this tab."),
                 Some(More::AddSongs) => note_page("Nothing was changed", "Press + in SpotibarX on the taskbar to try again."),
                 Some(More::LikedSongs) => note_page("Nothing was changed", "Open Liked Songs in SpotibarX on the taskbar to try again."),
-                None if allowed => note_page("You\u{2019}re signed in", "SpotibarX is connecting to your Spotify library. You can close this tab."),
+                None if allowed => note_page("Authorization received", "Return to SpotibarX for Step 5 of 6: it still needs to verify the sign-in, connect your library and start Soloist. Wait for the device pairing instructions or your player."),
                 None if r.error == "access_denied" => note_page("Sign-in was cancelled", "Click Sign in in SpotibarX on the taskbar to try again."),
                 None => note_page("Sign-in didn\u{2019}t finish", "Go back to SpotibarX on the taskbar and try again."),
             };

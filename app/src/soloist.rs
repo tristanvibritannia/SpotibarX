@@ -8,8 +8,70 @@ const COPY_TIMER:usize=211;
 const KEY_PAGE:&str="https://developer.spotify.com/dashboard/soloist";
 struct Secret(Vec<u8>);
 impl Drop for Secret {fn drop(&mut self){for b in &mut self.0{unsafe{std::ptr::write_volatile(b,0)}}}}
-struct Setup { exe: PathBuf, key: Secret, client: String, reconnect: bool }
-thread_local! {static CHOICE:RefCell<Option<Setup>>=const{RefCell::new(None)};}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step { Welcome, Executable, Key, WebApi }
+struct Draft {
+    step: Step,
+    exe: PathBuf,
+    client: String,
+    reconnect: bool,
+    key_saved: bool,
+    key_failed: bool,
+    key: Option<Secret>,
+    note: String,
+    first_open: bool,
+}
+thread_local! {static DRAFT:RefCell<Option<Draft>>=const{RefCell::new(None)};}
+const VERIFY_KEY:isize=3;
+
+fn valid_path(path:&Path)->bool {
+    path.is_absolute() && path.is_file() &&
+        path.file_name().is_some_and(|x|x.eq_ignore_ascii_case("soloist.exe")) &&
+        !path.to_string_lossy().starts_with(r"\\")
+}
+unsafe fn field(h:HWND,id:i32)->String {
+    let mut buf=[0u16;1024];
+    let n=GetDlgItemTextW(h,id,&mut buf) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+unsafe fn notice(h:HWND,msg:&str) {
+    let _=SetDlgItemTextW(h,222,&HSTRING::from(msg));
+}
+unsafe fn show_step(h:HWND) {
+    let (step,note)=DRAFT.with_borrow(|d|{
+        let d=d.as_ref().expect("setup draft");
+        (d.step,d.note.clone())
+    });
+    let groups:&[(Step,&[i32])]=&[
+        (Step::Welcome,&[230,231]),
+        (Step::Executable,&[232,233,202,204,206]),
+        (Step::Key,&[234,235,203,205,240]),
+        (Step::WebApi,&[236,237,211,212,238,239,208,209,210]),
+    ];
+    for (page,ids) in groups {
+        for id in *ids {
+            if let Ok(control)=GetDlgItem(Some(h),*id) {
+                let _=ShowWindow(control,if *page==step{SW_SHOW}else{SW_HIDE});
+            }
+        }
+    }
+    let title=match step{
+        Step::Welcome=>"Step 1 of 6 — Welcome",
+        Step::Executable=>"Step 2 of 6 — Find Spotify Soloist",
+        Step::Key=>"Step 3 of 6 — Soloist API key",
+        Step::WebApi=>"Step 4 of 6 — Spotify Web API",
+    };
+    let _=SetDlgItemTextW(h,220,&HSTRING::from(title));
+    let _=SetDlgItemTextW(h,1,if step==Step::WebApi{w!("Connect Spotify")}else{w!("Continue")});
+    if let Ok(back)=GetDlgItem(Some(h),213){let _=ShowWindow(back,if step==Step::Welcome{SW_HIDE}else{SW_SHOW});}
+    notice(h,&note);
+}
+unsafe fn change_step(h:HWND,step:Step,note:&str) {
+    DRAFT.with_borrow_mut(|d|{
+        if let Some(d)=d.as_mut(){d.step=step;d.note=note.to_owned();}
+    });
+    show_step(h);
+}
 fn open_first_dashboard()->bool{
     // Set this before launching so retries, cancellations and subsequent launches cannot reopen it.
     if !crate::store::client_id().is_empty() || crate::store::get_u32("DashboardOpened",0)!=0{return false}
@@ -23,17 +85,25 @@ fn open_first_dashboard()->bool{
 }
 unsafe extern "system" fn dialog(h:HWND,msg:u32,w:WPARAM,_:LPARAM)->isize{
     if msg==WM_INITDIALOG {
-        let _=SetDlgItemTextW(h,202,&HSTRING::from(crate::store::soloist_path()));
-        let _=SetDlgItemTextW(h,208,&HSTRING::from(crate::store::client_id()));
-        // The flyout itself is topmost. Keep this independent setup window visible,
-        // including when sign-in finishes in an external browser.
+        let (exe,client,reconnect,first)=DRAFT.with_borrow_mut(|d|{
+            let d=d.as_mut().expect("setup draft");
+            let first=d.first_open;
+            d.first_open=false;
+            (d.exe.to_string_lossy().into_owned(),d.client.clone(),d.reconnect,first)
+        });
+        let _=SetDlgItemTextW(h,202,&HSTRING::from(exe));
+        let _=SetDlgItemTextW(h,208,&HSTRING::from(client));
+        let _=SendDlgItemMessageW(h,210,BM_SETCHECK,WPARAM(usize::from(reconnect)),LPARAM(0));
         let _=SetWindowPos(h,Some(HWND_TOPMOST),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
         let _=SetDlgItemTextW(h,211,&HSTRING::from(crate::auth::REDIRECT_URI));
         let _=SetForegroundWindow(h);
-        let _opened=open_first_dashboard();
-        #[cfg(debug_assertions)]
-        if !crate::store::profile_suffix().is_empty() && std::env::var_os("SPOTIBARX_NO_BROWSER").is_some(){
-            eprintln!("setup-test: dialog ready, dashboard={_opened}");
+        show_step(h);
+        if first {
+            let _opened=open_first_dashboard();
+            #[cfg(debug_assertions)]
+            if !crate::store::profile_suffix().is_empty() && std::env::var_os("SPOTIBARX_NO_BROWSER").is_some(){
+                eprintln!("setup-test: dialog ready, dashboard={_opened}");
+            }
         }
         return 1
     }
@@ -61,29 +131,70 @@ unsafe extern "system" fn dialog(h:HWND,msg:u32,w:WPARAM,_:LPARAM)->isize{
                 Flags:OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST,..Default::default()};
             if GetOpenFileNameW(&mut of).as_bool(){let _=SetDlgItemTextW(h,202,PCWSTR(path.as_ptr()));}
         }
+        213=>{
+            let step=DRAFT.with_borrow(|d|d.as_ref().expect("setup draft").step);
+            match step{
+                Step::Welcome=>{},
+                Step::Executable=>change_step(h,Step::Welcome,""),
+                Step::Key=>{
+                    let _=SetDlgItemTextW(h,203,w!(""));
+                    change_step(h,Step::Executable,"");
+                }
+                Step::WebApi=>{
+                    let client=field(h,208);
+                    let reconnect=SendDlgItemMessageW(h,210,BM_GETCHECK,WPARAM(0),LPARAM(0)).0==1;
+                    DRAFT.with_borrow_mut(|d|{let d=d.as_mut().expect("setup draft");d.client=client;d.reconnect=reconnect;});
+                    change_step(h,Step::Key,"A previously saved key can be reused.");
+                }
+            }
+        }
         1=>{
-            let mut path=[0u16;1024];let mut key=[0u16;4098];
-            let n=GetDlgItemTextW(h,202,&mut path) as usize;
-            let p=PathBuf::from(String::from_utf16_lossy(&path[..n]));
-            if !p.is_absolute() || !p.is_file() || p.file_name().is_none_or(|x|!x.eq_ignore_ascii_case("soloist.exe")) || p.to_string_lossy().starts_with(r"\\"){
-                MessageBoxW(Some(h),w!("Choose the local soloist.exe from Spotify."),w!("SpotibarX"),MB_OK);return 1
+            let step=DRAFT.with_borrow(|d|d.as_ref().expect("setup draft").step);
+            match step{
+                Step::Welcome=>change_step(h,Step::Executable,""),
+                Step::Executable=>{
+                    let p=PathBuf::from(field(h,202));
+                    if !valid_path(&p){
+                        notice(h,"Choose the extracted local soloist.exe from Spotify, then continue.");
+                        return 1
+                    }
+                    DRAFT.with_borrow_mut(|d|d.as_mut().expect("setup draft").exe=p);
+                    change_step(h,Step::Key,"Executable found. The key is saved securely in the next step.");
+                }
+                Step::Key=>{
+                    let mut buf=[0u16;4098];
+                    let n=GetDlgItemTextW(h,203,&mut buf) as usize;
+                    let valid=n<=4096 && buf[..n].iter().all(|c|(33..=126).contains(c));
+                    let mut key=Secret(Vec::with_capacity(n+1));
+                    key.0.extend(buf[..n].iter().map(|v|*v as u8));
+                    for v in &mut buf{std::ptr::write_volatile(v,0)}
+                    if !valid {
+                        notice(h,"The key contains invalid characters or is too long. Paste your personal Soloist API key.");
+                        return 1
+                    }
+                    if key.0.is_empty(){
+                        let (saved,failed)=DRAFT.with_borrow(|d|{let d=d.as_ref().expect("setup draft");(d.key_saved,d.key_failed)});
+                        if failed || (!saved && crate::store::soloist_path().is_empty()){
+                            notice(h,"Enter your Soloist API key. Use Get API key to generate one.");
+                            return 1
+                        }
+                        change_step(h,Step::WebApi,"Using the previously saved key. Playback connection will be checked later.");
+                    }else{
+                        let _=SetDlgItemTextW(h,203,w!(""));
+                        DRAFT.with_borrow_mut(|d|d.as_mut().expect("setup draft").key=Some(key));
+                        let _=EndDialog(h,VERIFY_KEY);
+                    }
+                }
+                Step::WebApi=>{
+                    let Some(client)=crate::auth::valid_client_id(&field(h,208)) else{
+                        notice(h,"Enter the 32-character Client ID from your Web API application's dashboard. Do not enter its Client Secret.");
+                        return 1
+                    };
+                    let reconnect=SendDlgItemMessageW(h,210,BM_GETCHECK,WPARAM(0),LPARAM(0)).0==1;
+                    DRAFT.with_borrow_mut(|d|{let d=d.as_mut().expect("setup draft");d.client=client;d.reconnect=reconnect;});
+                    let _=EndDialog(h,1);
+                }
             }
-            let n=GetDlgItemTextW(h,203,&mut key) as usize;
-            let valid=n<=4096 && key[..n].iter().all(|c|(33..=126).contains(c));
-            let mut input=Secret(Vec::with_capacity(n+1));
-            input.0.extend(key[..n].iter().map(|v|*v as u8));
-            for v in &mut key{std::ptr::write_volatile(v,0)}
-            if !valid {MessageBoxW(Some(h),w!("Check the key and try again."),w!("SpotibarX"),MB_OK);return 1}
-            let mut buf=[0u16;128];let n=GetDlgItemTextW(h,208,&mut buf) as usize;
-            let Some(client)=crate::auth::valid_client_id(&String::from_utf16_lossy(&buf[..n])) else{
-                MessageBoxW(Some(h),w!("Enter your 32-character Spotify Web API Client ID."),w!("SpotibarX"),MB_OK);return 1
-            };
-            if input.0.is_empty() && crate::store::soloist_path().is_empty(){
-                MessageBoxW(Some(h),w!("Enter your Soloist API key."),w!("SpotibarX"),MB_OK);return 1
-            }
-            let reconnect=SendDlgItemMessageW(h,210,BM_GETCHECK,WPARAM(0),LPARAM(0)).0==1;
-            CHOICE.set(Some(Setup{exe:p,key:input,client,reconnect}));
-            let _=EndDialog(h,1);
         }
         2=>{let _=EndDialog(h,0);}
         _=>return 0,
@@ -117,42 +228,77 @@ fn exit(child:&Child,phase:&str,code:u32)->String{
 pub fn initial_needed()->bool{configuration_needed(false)}
 pub fn configuration_needed(force:bool)->bool{
     #[cfg(debug_assertions)]
-    if matches!(crate::store::profile_suffix().as_str(), "-e2e" | "-e2ebrowser" | "-e2ekeys" | "-e2esearch" | "-ciprobe"){return false}
+    if matches!(crate::store::profile_suffix().as_str(), "-e2e" | "-e2ebrowser" | "-e2ekeys" | "-e2esearch" | "-ciprobe"){
+        // Only the isolated browser fixture may explicitly exercise the real native
+        // wizard; its playback remains on the fake Soloist socket.
+        return crate::store::profile_suffix()=="-e2ebrowser" &&
+            crate::transport::fixture().is_some() &&
+            std::env::var_os("SPOTIBARX_TEST_NATIVE_SETUP").is_some() &&
+            crate::store::refresh_token().is_none()
+    }
     force || crate::auth::valid_client_id(&crate::store::client_id()).is_none() || !Path::new(&crate::store::soloist_path()).is_file()
 }
 pub fn configure_initial(stage:impl Fn(&str))->Result<(),String>{
     let dir=crate::store::data_dir().join("Soloist");
     std::fs::create_dir_all(&dir).map_err(|_|"Cannot create SpotibarX Soloist data folder.")?;
-    configure(&Job::new()?,&dir,&stage)
+    configure(&dir,&stage)
 }
-fn configure(job:&Job,dir:&Path,stage:&impl Fn(&str))->Result<(),String>{
-        CHOICE.set(None);
-        unsafe{let inst=GetModuleHandleW(None).map_err(|_|"Could not find the Soloist setup dialog.")?;
-            DialogBoxParamW(Some(inst.into()),PCWSTR(207usize as *const u16),None,Some(dialog),LPARAM(0));}
-        let Setup{exe,mut key,client,reconnect}=CHOICE.take().ok_or("Soloist setup cancelled. Choose Retry to resume.")?;
-        if !key.0.is_empty(){
-            stage("Saving your Soloist API key…");
-            let mut setup=launch(job,&exe,dir,&["setup-api-key"],None).map_err(|e|format!("Key setup: {e}"))?;
-            key.0.push(b'\n');
-            let sent=setup.input.take().is_some_and(|mut pipe|pipe.write_all(&key.0).is_ok());
-            drop(key);
-            let deadline=Instant::now()+Duration::from_secs(15);
-            loop{
-                if let Some(code)=setup.try_exit()?{if code!=0{return Err(exit(&setup,"key setup",code))}break}
-                if Instant::now()>deadline{return Err("Soloist key setup timed out. Use the latest official Windows build and Retry.".into())}
-                std::thread::sleep(Duration::from_millis(80));
+fn save_key(dir:&Path,exe:&Path,mut key:Secret)->Result<(),String>{
+    let job=Job::new()?;
+    let mut setup=launch(&job,exe,dir,&["setup-api-key"],None).map_err(|e|format!("Key setup: {e}"))?;
+    key.0.push(b'\n');
+    let sent=setup.input.take().is_some_and(|mut pipe|pipe.write_all(&key.0).is_ok());
+    drop(key);
+    let deadline=Instant::now()+Duration::from_secs(15);
+    loop{
+        if let Some(code)=setup.try_exit()?{if code!=0{return Err(exit(&setup,"key setup",code))}break}
+        if Instant::now()>deadline{return Err("Soloist key setup timed out. Use the latest official Windows build and Retry.".into())}
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    if !sent{return Err("Soloist did not accept the API key on standard input. Update Soloist and Retry.".into())}
+    Ok(())
+}
+fn configure(dir:&Path,stage:&impl Fn(&str))->Result<(),String>{
+    let mut draft=Draft{
+        step:Step::Welcome,exe:PathBuf::from(crate::store::soloist_path()),client:crate::store::client_id(),
+        reconnect:false,key_saved:false,key_failed:false,key:None,note:String::new(),first_open:true,
+    };
+    let inst=unsafe{GetModuleHandleW(None)}.map_err(|_|"Could not find the Soloist setup dialog.")?;
+    loop {
+        DRAFT.set(Some(draft));
+        let answer=unsafe{DialogBoxParamW(Some(inst.into()),PCWSTR(207usize as *const u16),None,Some(dialog),LPARAM(0))};
+        draft=DRAFT.take().ok_or("Spotify setup could not resume. Choose Retry.")?;
+        if answer==VERIFY_KEY {
+            let key=draft.key.take().ok_or("Missing Soloist API key. Choose Retry.")?;
+            stage("Step 3 of 6: Saving your Soloist API key…");
+            match save_key(dir,&draft.exe,key) {
+                Ok(())=>{
+                    draft.key_saved=true;
+                    draft.key_failed=false;
+                    draft.step=Step::WebApi;
+                    draft.note="Soloist accepted the key setup command. Playback connection will be checked later.".into();
+                }
+                Err(msg)=>{
+                    draft.key_saved=false;
+                    draft.key_failed=true;
+                    draft.step=Step::Key;
+                    draft.note=msg;
+                }
             }
-            if !sent{return Err("Soloist did not accept the API key on standard input. Update Soloist and Retry.".into())}
+            continue
         }
-        crate::store::save_soloist(&exe.to_string_lossy());
-        // Refresh tokens belong to the Web API app that issued them. Reauthorize only
-        // when changing that app or explicitly reconnecting the library.
-        if reconnect || crate::auth::valid_client_id(&crate::store::client_id()).as_deref()!=Some(client.as_str()){
+        if answer!=1{return Err("Soloist setup cancelled. Choose Retry to resume.".into())}
+        if !valid_path(&draft.exe){return Err("The Soloist executable is no longer available. Choose Retry.".into())}
+        crate::store::save_soloist(&draft.exe.to_string_lossy());
+        // Only change the saved client after the user completes the native setup.
+        // Refresh tokens belong to the Web API app that issued them.
+        if draft.reconnect || crate::auth::valid_client_id(&crate::store::client_id()).as_deref()!=Some(draft.client.as_str()){
             crate::store::set_refresh_token(None);
             crate::store::LastPlayed::forget();
         }
-        crate::store::set_client_id(&client);
-        Ok(())
+        crate::store::set_client_id(&draft.client);
+        return Ok(())
+    }
 }
 pub fn start(name:&str,stage:impl Fn(&str))->Result<Player,String>{
     #[cfg(debug_assertions)]

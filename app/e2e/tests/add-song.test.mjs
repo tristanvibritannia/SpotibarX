@@ -195,7 +195,7 @@ test('songs asked for before signing out don’t get in the way of the plus afte
   const page = await context.newPage();
   await page.goto((await app.waitPage(/http:/)));
   await page.getByRole('button', { name: 'Continue' }).click();
-  await page.getByRole('heading', { name: 'You’re signed in' }).waitFor();
+  await page.getByRole('heading', { name: 'Authorization received' }).waitFor();
   await context.close();
   await app.press('Playlist 3, 5 songs');
   await until(() => t.fake.device, 'the player to register its device with Spotify');

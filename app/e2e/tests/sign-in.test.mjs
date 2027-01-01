@@ -2,7 +2,10 @@
 // Chromium, and a local fake of Spotify's accounts service and Web API.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CLIENT_ID, CREDENTIAL, ID, regValue, until } from '../lib/app.mjs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CLIENT_ID, CREDENTIAL, EXE, ID, regValue, until } from '../lib/app.mjs';
 import { suite } from '../lib/suite.mjs';
 
 const t = suite({ browser: true });
@@ -36,7 +39,7 @@ test('a new user signs in through the setup page, sees their playlists, and stay
   // policy cancelled that redirect, so nothing happened) and come back signed in.
   await submitId(page, CLIENT_ID.toUpperCase());
   await page.waitForURL(u => u.href.startsWith('http://127.0.0.1:8990/login'), { timeout: 15_000 });
-  await page.getByRole('heading', { name: 'You’re signed in' }).waitFor();
+  await page.getByRole('heading', { name: 'Authorization received' }).waitFor();
   await page.context().close();
 
   const authorize = t.fake.find('GET', '/authorize').at(-1);
@@ -58,6 +61,53 @@ test('a new user signs in through the setup page, sees their playlists, and stay
   await app.waitFor('Playlist 1, 5 songs');
   const refresh = t.fake.find('POST', '/api/token').map(r => Object.fromEntries(new URLSearchParams(r.body)));
   assert.deepEqual(refresh.map(r => [r.grant_type, r.refresh_token, r.client_id]), [['refresh_token', token, CLIENT_ID]]);
+});
+
+
+test('completed native setup goes directly to Spotify authorization without a duplicate Client ID form', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'spotibarx-setup-'));
+  const path = join(dir, 'soloist.exe');
+  copyFileSync(EXE, path); // fixture playback never runs this executable
+  let app;
+  try {
+    t.fake.state.soloistLoggedIn=false;
+    app = await t.start({ settings: { SoloistPath: path, ClientId: CLIENT_ID }, env: { SPOTIBARX_TEST_NATIVE_SETUP: '1' } });
+    const cmd = (action, id) => t.driver.cmd('setup-' + action + ' ' + app.pid + (id === undefined ? '' : ' ' + id));
+    await until(async () => (await cmd('visible')).visible, 'native setup wizard');
+    for (const name of ['Step 1 of 6 — Welcome','Step 2 of 6 — Find Spotify Soloist','Step 3 of 6 — Soloist API key','Step 4 of 6 — Spotify Web API']) {
+      await until(async () => (await cmd('control', 220)).name === name, name);
+      await cmd('press', 1);
+    }
+    const url = await app.waitPage(/^https:\/\/accounts\.spotify\.com\/authorize\?/);
+    assert.ok(!app.fake.pages.some(url => url.includes('/setup?k=')), 'no duplicate setup form');
+    const context = await t.browser.newContext({ ignoreHTTPSErrors: true });
+    try {
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('heading', { name: 'Authorization received' }).waitFor();
+      await app.waitFor('Playlist 1, 5 songs');
+      await app.waitStatus(/^Step 6 of 6: In Spotify on the same network/);
+      assert.ok(t.fake.state.refresh.has(await storedToken()), 'real PKCE exchange completed');
+      t.fake.pairSoloist(true);
+      await app.waitStatus('Setup complete — Spotify playback connected.');
+      await app.waitStatus(null);
+    } finally { await context.close(); }
+  } finally {
+    if (app && (await t.driver.cmd('setup-visible ' + app.pid)).visible) await t.driver.cmd('setup-press ' + app.pid + ' 2');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('authorization callback does not claim success when the token exchange fails', async () => {
+  const app = await t.start();
+  t.fake.fail('POST', '/api/token', 400, { body: { error: 'invalid_grant' } });
+  const page = await openSetup(app);
+  await submitId(page, CLIENT_ID);
+  await page.getByRole('heading', { name: 'Authorization received' }).waitFor();
+  await page.context().close();
+  await app.waitStatus('Sign-in failed. Check the Client ID and redirect URI, then try again.');
+  assert.equal(await storedToken(), null);
+  await app.waitFor('Sign in');
 });
 
 test('an address for the browser that would add headers to the reply is refused', async () => {
@@ -137,7 +187,7 @@ test('signing out keeps the Client ID, so signing in again only takes Continue',
   await page.getByText('Use another Spotify app').click();
   assert.equal(await create.isVisible(), true);
   await page.getByRole('button', { name: 'Continue' }).click();
-  await page.getByRole('heading', { name: 'You’re signed in' }).waitFor();
+  await page.getByRole('heading', { name: 'Authorization received' }).waitFor();
   await page.context().close();
   await app.waitFor('Playlist 1, 5 songs');
 });

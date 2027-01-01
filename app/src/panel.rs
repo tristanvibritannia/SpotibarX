@@ -1362,6 +1362,7 @@ impl Ui {
             Status::Connecting | Status::Pairing if !self.status_msg.is_empty() => Some(self.status_msg.clone()),
             Status::Connecting => Some("Connecting".into()),
             Status::Pairing => Some("Pair Soloist in Spotify".into()),
+            Status::Waiting if !self.status_msg.is_empty() => Some(self.status_msg.clone()),
             Status::Waiting => Some("Finish in your browser".into()),
             Status::Starting => Some("Starting".into()),
             Status::SignedOut | Status::Failed if !self.status_msg.is_empty() => Some(self.status_msg.clone()),
@@ -2780,8 +2781,8 @@ impl Ui {
         // Signed out, the header's "Sign in" is the title.
         let (title, body, action): (&str, &str, Option<(&str, Act, bool)>) = match self.status {
             Status::Waiting => (
-                "Finish in your browser",
-                "SpotibarX signs in by itself once you\u{2019}re done.",
+                if self.status_msg.is_empty() {"Finish in your browser"} else {self.status_msg.as_str()},
+                if self.status_msg.is_empty() {"SpotibarX signs in by itself once you\u{2019}re done."} else {"If Spotify reports an app or redirect URI error, cancel and review your Web API app settings."},
                 Some(("Cancel", Act::Cancel, false)),
             ),
             Status::Starting => ("Starting\u{2026}", "", None),

@@ -198,6 +198,8 @@ struct App {
     tracking_leave: bool,
     playlists_at: Option<Instant>,
     library_loading: bool,
+    /// True only while the new native setup is handing off to authorization and pairing.
+    guided_setup: bool,
     // A bounded record of playlist snapshots superseded by acknowledged local additions.
     superseded: VecDeque<(String,String)>,
     restarts: u32,
@@ -2042,17 +2044,22 @@ fn on_engine(app: &mut App, raw: &str) {
                 }
                 "setup" => app.ui.status = Status::Starting,
                 "connecting" => {
+                    if app.guided_setup && !msg.is_empty(){app.ui.status_msg=format!("Step 5 of 6: {msg}");}
                     if app.ui.status != Status::Ready {
                         app.ui.status = Status::Connecting;
                     }
                 }
                 // Spotify dropped the player for a moment; the SDK connects it again.
                 "reconnecting" => app.ui.status = Status::Connecting,
-                "pairing" => app.ui.status = Status::Pairing,
+                "pairing" => {
+                    app.ui.status = Status::Pairing;
+                    if app.guided_setup {app.ui.status_msg=format!("Step 6 of 6: {msg}");}
+                }
                 // The player can't run (no Premium, or this PC can't run it): say why and offer Retry.
                 "failed" => app.ui.status = Status::Failed,
                 "ready" => {
                     app.ui.status = Status::Ready;
+                    if std::mem::take(&mut app.guided_setup){toast(app,"Setup complete — Spotify playback connected.");}
                 }
                 _ => {
                     // An error from the player: keep the panel usable and say what happened.
@@ -2087,7 +2094,8 @@ fn on_engine(app: &mut App, raw: &str) {
             app.ui.playlists_retry_at = None;
             app.library_loading = false;
             app.ui.view = View::Main;
-            act(app, Act::SignIn);
+            app.guided_setup=true;
+            start_guided_authorization(app);
         }
         "refresh" => {
             let token = v.get("token").and_then(Value::str);
@@ -2107,7 +2115,10 @@ fn on_engine(app: &mut App, raw: &str) {
                 "add" => (auth::More::AddSongs, "Allow adding songs in your browser"),
                 "liked" => (auth::More::LikedSongs, "Allow liked songs in your browser"),
                 "recent" => (auth::More::Recent, "Allow listening history in your browser"),
-                _ => return auth::provide_url(&url),
+                _ => {
+                    if auth::provide_url(&url){open_in_browser(&url);}
+                    return;
+                }
             };
             if auth::begin_more(app.main, WM_AUTH, &store::client_id(), &url, more) {
                 app.ui.allowing = more == auth::More::LikedSongs;
@@ -2678,6 +2689,20 @@ fn choose_option(app:&mut App,i:usize){
     invalidate(app.panel);
 }
 
+/// The native wizard already collected the Client ID; reuse it without the
+/// duplicate form, while retaining the same PKCE and loopback callback.
+fn start_guided_authorization(app:&mut App) {
+    let client=store::client_id();
+    if auth::begin_direct(app.main, WM_AUTH, &client) {
+        app.ui.status=Status::Waiting;
+        app.ui.status_msg="Step 5 of 6: Finish in your browser.".into();
+        engine::send(format!(r#"{{"t":"authUrl","client":{}}}"#,js(&client)));
+    } else {
+        app.ui.status=Status::SignedOut;
+        app.ui.status_msg=format!("Could not start Spotify authorization on {}. Check that the port is available and try Sign in again.",auth::ADDR);
+    }
+}
+
 fn act(app: &mut App, a: Act) {
     if matches!(a, Act::Toggle | Act::SignOut) {
         drop_jump(app);
@@ -2691,6 +2716,7 @@ fn act(app: &mut App, a: Act) {
                 invalidate(app.panel);
                 return;
             }
+            if app.guided_setup {start_guided_authorization(app);return;}
             // The browser opens SpotibarX's setup page, which asks for the person's own Spotify app
             // (filled in with the one saved) and then goes on to Spotify's sign-in.
             match auth::begin(app.main, WM_AUTH, &store::client_id()) {
@@ -3029,6 +3055,7 @@ fn act(app: &mut App, a: Act) {
             sync_keys(app);
         }
         Act::SignOut => {
+            app.guided_setup=false;
             app.ui.settings_return=None;
             cancel_sleep(app);
             app.ui.clear_queue();
@@ -3048,12 +3075,14 @@ fn act(app: &mut App, a: Act) {
             start_engine(app);
         }
         Act::Cancel => {
+            app.guided_setup=false;
             // Stop waiting for the browser: the listener lets go of its port.
             auth::cancel();
             app.ui.status = Status::SignedOut;
             app.ui.status_msg.clear();
         }
         Act::SpotifySetup => {
+            app.guided_setup=false;
             app.ui.settings_return=None;
             auth::cancel();
             app.ui.view = View::Main;
@@ -4229,6 +4258,7 @@ fn main() {
             tracking_leave: false,
             playlists_at: None,
             library_loading: false,
+            guided_setup: false,
             superseded: VecDeque::new(),
             restarts: 0,
             tray: false,

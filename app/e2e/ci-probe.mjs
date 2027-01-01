@@ -12,7 +12,16 @@ let driver, app, result;
 try {
   driver = await Driver.start();
   await resetProfile(driver);
+  // Use the same isolated stand-in taskbar that widget.test.mjs creates; otherwise
+  // the private desktop has no taskbar to measure placement against.
+  await driver.cmd('taskbar');
+  // Include the fixture's credential preparation and desktop attach in this reproducible
+  // harness-to-window timing; this is not a real Spotify or cold OS startup benchmark.
+  const startupStart = performance.now();
   app = await launch({ driver, fake, signedIn: true });
+  const windowsReadyMs = Math.round(performance.now() - startupStart);
+  await app.placed();
+  const taskbarReadyMs = Math.round(performance.now() - startupStart);
   result = await until(async () => {
     const status = (await app.tree()).status;
     if (fake.device) return 'ready';
@@ -24,6 +33,10 @@ try {
   if (process.env.SPOTIBARX_CI_MEASURE === '1') {
     await app.waitFor('Playlist 1, 5 songs');
     await app.waitStatus(null);
+    const connectionReadyMs = Math.round(performance.now() - startupStart);
+    const startup = `Fixture startup (debug, includes harness preparation): windows=${windowsReadyMs} ms; taskbar=${taskbarReadyMs} ms; playlist + ready=${connectionReadyMs} ms`;
+    console.log(startup);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, startup + '\n');
     await app.hide();
     if ((await driver.cmd('tree')).visible) throw new Error('Cannot measure with the panel still visible');
     // The fake player runs on this Node event loop. Never block it during a sample.

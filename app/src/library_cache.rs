@@ -130,9 +130,9 @@ impl CachedRows {
         let id = text(v, "id");
         let fetched = v.get("fetched")?.u64()?;
         if (id != crate::spotify::RECENT_ID && !valid_id(&id)) || now().checked_sub(fetched)? > MAX_AGE { return None; }
-        let raw = text(v, "items");
+        let raw = v.get("items")?.str()?;
         if raw.len() > ENTRY_BYTES { return None; }
-        let Value::Array(rows) = json::parse(&raw)? else { return None };
+        let Value::Array(rows) = json::parse(raw)? else { return None };
         let count = rows.len();
         if id == crate::spotify::RECENT_ID && count > 50 { return None; }
         let items = normalized_rows(&rows)?;
@@ -149,25 +149,41 @@ impl CachedRows {
 pub struct RowCache { entries: Vec<CachedRows> }
 impl RowCache {
     pub fn load(path: &Path, key: &str, user: &str) -> Self {
-        fn read(path: &Path, key: &str, user: &str) -> Option<RowCache> {
-            if key.is_empty() || user.is_empty() { return None; }
-            let mut raw = String::new();
-            fs::File::open(path).ok()?.take(ROW_BYTES + 1).read_to_string(&mut raw).ok()?;
-            if raw.len() as u64 > ROW_BYTES { return None; }
-            let v = json::parse(&raw)?;
-            if v.get("version")?.u64()? != 1 || text(&v, "key") != key || text(&v, "user") != user { return None; }
-            let Value::Array(rows) = v.get("entries")? else { return None };
-            if rows.len() > ENTRY_LIMIT { return None; }
-            let mut entries = Vec::new();
-            for row in rows {
-                if let Some(entry) = CachedRows::from_disk(row) {
-                    if entries.iter().any(|r: &CachedRows| r.id == entry.id) { return None; }
-                    entries.push(entry);
-                }
+        Self::read(path, key, user, None).unwrap_or_default()
+    }
+    // A filtered cache must never be written back. Return just the requested entry.
+    pub fn lookup(path: &Path, key: &str, user: &str, id: &str) -> Option<CachedRows> {
+        Self::read(path, key, user, Some(id))?.entries.into_iter().find(|r| r.id == id)
+    }
+    fn read(path: &Path, key: &str, user: &str, only: Option<&str>) -> Option<Self> {
+        if key.is_empty() || user.is_empty() { return None; }
+        let mut raw = String::new();
+        fs::File::open(path).ok()?.take(ROW_BYTES + 1).read_to_string(&mut raw).ok()?;
+        if raw.len() as u64 > ROW_BYTES { return None; }
+        let v = json::parse(&raw)?;
+        drop(raw);
+        if v.get("version")?.u64()? != 1 || v.get("key")?.str()? != key || v.get("user")?.str()? != user { return None; }
+        let Value::Array(rows) = v.get("entries")? else { return None };
+        if rows.len() > ENTRY_LIMIT { return None; }
+        // Repeated IDs need full validation: two valid entries invalidate the file,
+        // while an expired or invalid occurrence must still be ignored.
+        let only = only.filter(|_| {
+            let mut ids = [""; ENTRY_LIMIT];
+            for (i, id) in rows.iter().filter_map(|row| row.get("id")?.str()).enumerate() {
+                if ids[..i].contains(&id) { return false; }
+                ids[i] = id;
             }
-            Some(RowCache { entries })
+            true
+        });
+        let mut entries = Vec::new();
+        for row in rows {
+            if only.is_some_and(|id| row.get("id").and_then(Value::str) != Some(id)) { continue; }
+            if let Some(entry) = CachedRows::from_disk(row) {
+                if entries.iter().any(|r: &CachedRows| r.id == entry.id) { return None; }
+                entries.push(entry);
+            }
         }
-        read(path, key, user).unwrap_or_default()
+        Some(Self { entries })
     }
     pub fn get(&self, id: &str) -> Option<&CachedRows> { self.entries.iter().find(|r| r.id == id) }
     pub fn remove(&mut self, id: &str) { self.entries.retain(|r| r.id != id); }
@@ -313,6 +329,43 @@ mod tests {
         let prefix=CachedRows::from_items("liked",&many,true).unwrap();
         assert!(prefix.count<=ROW_LIMIT && !prefix.complete);
         let _=fs::remove_file(path);
+    }
+    #[test]
+    fn single_lookup_preserves_validation_and_partial_rows() {
+        let path = std::env::temp_dir().join(format!("spotibarx-lookup-{}.json", std::process::id()));
+        let song = json::parse(r#"{"name":"Track","uri":"spotify:track:abc"}"#).unwrap();
+        let liked = CachedRows::from_items("liked", &[song], false).unwrap();
+        let other = CachedRows::from_items("p1", &[], true).unwrap();
+        let mut cache = RowCache { entries: vec![other.clone(), liked.clone()] };
+        cache.save(&path, "key", "alice");
+        let lookup = |id| RowCache::lookup(&path, "key", "alice", id);
+        let row = lookup("liked").unwrap();
+        assert_eq!(row.items, liked.items);
+        assert_eq!(row.fetched, liked.fetched);
+        assert_eq!(row.count, 1);
+        assert!(!row.complete);
+        assert!(lookup("missing").is_none());
+        assert!(RowCache::lookup(&path, "wrong", "alice", "liked").is_none());
+        assert!(RowCache::lookup(&path, "key", "bob", "liked").is_none());
+        cache.entries[0].items = r#"[{"uri":"https://example.org/track"}]"#.into();
+        cache.save(&path, "key", "alice");
+        assert!(lookup("p1").is_none());
+        assert_eq!(lookup("liked").unwrap().items, liked.items);
+        cache.entries.push(other.clone());
+        cache.save(&path, "key", "alice");
+        assert!(lookup("p1").is_some());
+        assert!(lookup("liked").is_some());
+        cache.entries[0] = other;
+        cache.save(&path, "key", "alice");
+        assert!(lookup("p1").is_none());
+        assert!(lookup("liked").is_none());
+        assert!(RowCache::load(&path, "key", "alice").entries.is_empty());
+        cache.entries[0].fetched = now().saturating_sub(MAX_AGE + 1);
+        cache.entries[1].fetched = now().saturating_sub(MAX_AGE + 1);
+        cache.save(&path, "key", "alice");
+        assert!(lookup("p1").is_some());
+        assert!(lookup("liked").is_none());
+        fs::remove_file(path).unwrap();
     }
     #[test]
     fn row_cache_rejects_untrusted_uris_and_projects_known_fields() {

@@ -81,7 +81,14 @@ fn populated_cache_lookup() {
     assert_eq!(loaded.get("p0").unwrap().count, 400);
     assert_eq!(loaded.get("p15").unwrap().count, 400);
     let full_ns = median_ns(full);
+    let single = || RowCache::lookup(&path, "fixture", "listener", "p15").unwrap();
+    let row = single();
+    let expected = loaded.get("p15").unwrap();
+    assert_eq!(row.items, expected.items);
+    assert_eq!(row.count, expected.count);
+    assert_eq!(row.complete, expected.complete);
+    let single_ns = median_ns(single);
     let _ = writeln!(std::io::stdout().lock(),
-        "Cache lookup, 16 x 400 songs (median of 9): full load {full_ns} ns");
+        "Cache lookup, 16 x 400 songs (median of 9): full load {full_ns} ns, one list {single_ns} ns");
     std::fs::remove_file(path).unwrap();
 }

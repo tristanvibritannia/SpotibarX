@@ -1,6 +1,7 @@
 //! Encoding helpers for cover pixels and sign-in randomness.
 
-/// Decodes padded base64. None for text that isn't, or is empty.
+/// Only synthetic test messages still carry cover pixels as padded Base64.
+#[cfg(any(debug_assertions, test))]
 pub fn base64(text: &str) -> Option<Vec<u8>> {
     let text = text.trim().as_bytes();
     if text.is_empty() || !text.len().is_multiple_of(4) {

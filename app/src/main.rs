@@ -25,6 +25,8 @@ mod json;
 mod keys;
 mod motion;
 mod panel;
+#[cfg(test)]
+mod perf_tests;
 #[cfg(debug_assertions)]
 mod preview;
 mod shortcuts;
@@ -1966,14 +1968,38 @@ fn cover_failed(app: &mut App, url: &str) {
 
 fn flush_images(app: &mut App) {
     for (url, size, urgent) in std::mem::take(&mut app.ui.want) {
-        if !engine::request_image(&url, size, urgent) {
+        if let Err(url) = engine::request_image(url, size, urgent) {
             cover_failed(app, &url);
         }
     }
     if app.ui.images.len() > COVERS_KEPT { tidy_art(app); }
 }
 
-// ---- Messages from the player page ------------------------------------------------------------
+/// Ignore evicted covers and late thumbnails that would replace a sharper image.
+fn on_cover(app: &mut App, key: &str, size: u32, pixels: Vec<u8>) {
+    let Some(img) = app.ui.images.get_mut(key) else { return };
+    if covers::pixel_bytes(size) != Some(pixels.len()) {
+        if img.px.is_empty() {
+            cover_failed(app, key);
+            invalidate(app.panel);
+        }
+        return;
+    }
+    if !img.px.is_empty() && img.size > size { return; }
+    img.size = size;
+    img.px = pixels;
+    img.bmp = None;
+    img.failed = None;
+    invalidate(app.panel);
+    if app.ui.images.len() > COVERS_KEPT || app.ui.images.values().map(|i| i.px.len()).sum::<usize>() > 4 * 1024 * 1024 {
+        tidy_art(app);
+    }
+    if key == band_shows(app).img {
+        sync_band(app);
+    }
+}
+
+// ---- Messages from the player ---------------------------------------------------------------
 
 /// A song as the page sends it.
 fn track(v: &Value) -> Track {
@@ -2477,31 +2503,15 @@ fn on_engine(app: &mut App, raw: &str) {
             toast(app, text(&v, "msg"));
             log_line(PLAYBACK_LOG, "Soloist reported a playback failure.");
         }
+        // The debug fixture can inject malformed JSON images to exercise the same bounds.
+        #[cfg(debug_assertions)]
         "image" => {
             let key = text(&v, "key");
-            // Spotify's script shares the page, so the size is checked before anything is worked out from it.
-            let size = v.get("size").and_then(Value::u64).filter(|s| *s <= panel::COVER_MAX as u64).unwrap_or(0) as u32;
-            let px = v.get("px").and_then(Value::str).filter(|s| size > 0 && s.len() <= ((size * size * 4) as usize).div_ceil(3) * 4).and_then(encoding::base64).unwrap_or_default();
-            if let Some(img) = app.ui.images.get_mut(&key) {
-                if size > 0 && px.len() == (size * size * 4) as usize {
-                    if !img.px.is_empty() && img.size > size { return; }
-                    img.size = size;
-                    img.px = px;
-                    img.bmp = None;
-                    img.failed = None;
-                    invalidate(app.panel);
-                    if app.ui.images.len() > COVERS_KEPT || app.ui.images.values().map(|i|i.px.len()).sum::<usize>() > 4 * 1024 * 1024 {
-                        tidy_art(app);
-                    }
-                    if key == band_shows(app).img {
-                        sync_band(app);
-                    }
-                } else if img.px.is_empty() {
-                    // No user input or progress redraw is needed to retry once.
-                    cover_failed(app, &key);
-                    invalidate(app.panel);
-                }
-            }
+            let size = v.get("size").and_then(Value::u64).and_then(|s| u32::try_from(s).ok()).unwrap_or(0);
+            let px = covers::pixel_bytes(size).and_then(|len| {
+                v.get("px")?.str().filter(|s| s.len() <= len.div_ceil(3) * 4).and_then(encoding::base64)
+            });
+            on_cover(app, &key, size, px.unwrap_or_default());
         }
         "log" => debug_log(&text(&v, "msg")),
         "engineFailed" => {
@@ -3486,8 +3496,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 LRESULT(0)
             }
             WM_ENGINE => {
-                while let Some(m) = engine::next_message() {
-                    with(|a| on_engine(a, &m));
+                while let Some(event) = engine::next_message() {
+                    with(|a| match event {
+                        engine::Event::Message(raw) => on_engine(a, &raw),
+                        engine::Event::Cover { url, size, pixels } => on_cover(a, &url, size, pixels),
+                    });
                 }
                 LRESULT(0)
             }

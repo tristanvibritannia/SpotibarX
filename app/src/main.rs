@@ -1650,11 +1650,22 @@ fn band_shows(app: &App) -> band::Shown {
 
 /// A press on one of the widget's controls.
 fn band_act(app: &mut App, hit: band::Hit) {
+    if !app.band.as_ref().is_some_and(|b| b.has_hit(hit)) { return; }
     match hit {
         band::Hit::Toggle => act(app, Act::Toggle),
         band::Hit::Prev => act(app, Act::Prev),
         band::Hit::Next => act(app, Act::Next),
         band::Hit::Resume => resume_last(app),
+        band::Hit::Shuffle => act(app, Act::Shuffle),
+        band::Hit::Repeat => act(app, Act::Repeat),
+        band::Hit::Volume => {
+            if app.ui.volume <= 0.001 && app.ui.muted_from.is_none() {
+                set_volume(app, 0.05);
+                save_volume(app);
+            } else {
+                act(app, Act::Mute);
+            }
+        }
         band::Hit::Open => {
             let r = app.band.as_ref().map(|b| b.screen_rect()).unwrap_or_default();
             app.anchor_at = Some(POINT { x: (r.left + r.right) / 2, y: r.top });
@@ -1680,10 +1691,10 @@ fn sync_band(app: &mut App) {
     }
     let shown = band_shows(app);
     let px = (COVER_DIP * app.band.as_ref().map_or(1.0, |b| b.scale())).ceil() as u32;
-    app.ui.request_cover_priority(&shown.img, px, true);
+    let style = app.ui.flags.band_style(app.taskbar_light, app.ui.volume <= 0.001);
+    if style.artwork { app.ui.request_cover_priority(&shown.img, px, true); }
     let cover = app.ui.images.get(&shown.img).filter(|i| !i.px.is_empty()).map(|i| (i.size, i.px.as_slice()));
     if let Some(b) = app.band.as_mut() {
-        let style = band::Style { light: app.taskbar_light, text: app.ui.flags.band_text, progress: app.ui.flags.band_progress, scroll: app.ui.flags.band_scroll };
         b.update(&app.gfx, &app.ui.now, &shown, cover, style);
     }
     // The widget is placed once the taskbar's buttons are known (so it never covers them). If
@@ -1696,7 +1707,8 @@ fn sync_band(app: &mut App) {
 
 fn sync_band_timer(app: &mut App) {
     // Only the optional taskbar progress line needs a once-a-second redraw.
-    let tick = app.ui.flags.band_progress && app.ui.flags.band_text
+    let style = app.ui.flags.band_style(app.taskbar_light, app.ui.volume <= 0.001);
+    let tick = style.progress
         && app.ui.now.active && !app.ui.now.paused && app.ui.now.dur_ms > 0.0
         && app.band.as_ref().is_some_and(|b| b.on_screen());
     if tick != app.band_timer {
@@ -1716,7 +1728,7 @@ fn redraw_band(app: &mut App) {
     let shown = band_shows(app);
     let cover = app.ui.images.get(&shown.img).filter(|i| !i.px.is_empty()).map(|i| (i.size, i.px.as_slice()));
     if let Some(b) = app.band.as_mut() {
-        let style = band::Style { light: app.taskbar_light, text: app.ui.flags.band_text, progress: app.ui.flags.band_progress, scroll: app.ui.flags.band_scroll };
+        let style = app.ui.flags.band_style(app.taskbar_light, app.ui.volume <= 0.001);
         b.redraw(&app.gfx, &app.ui.now, &shown, cover, style);
     }
 }
@@ -1832,6 +1844,7 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     a.ui.volume=v;
                     if v>0.001 {a.ui.muted_from=None;}
                     invalidate(a.panel);
+                    if a.ui.flags.band_style(a.taskbar_light, v <= 0.001).volume { redraw_band(a); }
                     // A trailing edge debounce combines a wheel burst into one local socket message.
                     if SetTimer(Some(a.main),T_WHEEL_VOLUME,120,None)==0 {flush_volume(a);}
                 });
@@ -3015,6 +3028,13 @@ fn act(app: &mut App, a: Act) {
         Act::BandText => {
             app.ui.flags.band_text = !app.ui.flags.band_text;
             store::set_u32("BandText", app.ui.flags.band_text as u32);
+            // Preserve the migrated choice when the new title and artist switches diverge.
+            store::set_u32("BandArtist", app.ui.flags.band_option(panel::BandOption::Artist) as u32);
+        }
+        Act::BandOption(option) => {
+            let value = !app.ui.flags.band_option(option);
+            app.ui.flags.band_options[option as usize] = value;
+            store::set_u32(option.key(), value as u32);
         }
         Act::BandScroll => {
             app.ui.flags.band_scroll = !app.ui.flags.band_scroll;
@@ -3174,6 +3194,7 @@ fn set_volume(app: &mut App, v: f32) {
     }
     engine::send(format!("{{\"t\":\"volume\",\"v\":{v}}}"));
     invalidate(app.panel);
+    if app.ui.flags.band_style(app.taskbar_light, v <= 0.001).volume { redraw_band(app); }
 }
 
 /// The flyout's keys. Tab and Shift+Tab move between the controls, Up and Down between the rows
@@ -4222,6 +4243,14 @@ fn main() {
             keys: store::get_u32("MediaKeys", 1) != 0,
             theme: store::theme(),
             band_text: store::get_u32("BandText", 1) != 0,
+            band_options: panel::BandOption::ALL.map(|option| {
+                let default = match option {
+                    panel::BandOption::Artwork => 1,
+                    panel::BandOption::Artist => store::get_u32("BandText", 1),
+                    _ => 0,
+                };
+                store::get_u32(option.key(), default) != 0
+            }),
             band_scroll: store::get_u32("BandScroll", 1) != 0,
             band_progress: store::get_u32("BandProgress", 0) != 0,
             song_covers: store::get_u32("SongCovers", 0) != 0,

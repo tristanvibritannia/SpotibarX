@@ -104,6 +104,7 @@ pub enum Act {
     Glass,
     /// Settings: show the song's name and artist in the taskbar widget.
     BandText,
+    BandOption(BandOption),
     /// Settings: scroll long song titles independently of Windows visual effects.
     BandScroll,
     /// Settings: show progress under the taskbar text.
@@ -154,7 +155,7 @@ impl Act {
     }
 
     fn setting_switch(self) -> bool {
-        matches!(self, Act::Glass | Act::BandText | Act::BandScroll | Act::BandProgress |
+        matches!(self, Act::Glass | Act::BandText | Act::BandScroll | Act::BandProgress | Act::BandOption(_) |
             Act::SongCovers | Act::MotionEffects | Act::LyricsEnabled | Act::Startup | Act::MediaKeys)
     }
 
@@ -189,7 +190,9 @@ impl Act {
             Act::PlayAll => 14,
             Act::ShuffleAll => 15,
             Act::Settings => 16,
+            Act::SettingsSection(Section::Taskbar) => 59,
             Act::SettingsSection(section) => 55 + section as i32,
+            Act::BandOption(option) => 60 + option as i32,
             Act::PlaylistsTab => 58,
             Act::BandText => 17,
             Act::Startup => 18,
@@ -553,6 +556,22 @@ pub enum Section {
     General,
     Appearance,
     Account,
+    Taskbar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BandOption { Compact, Artwork, Artist, Shuffle, Repeat, Volume }
+
+impl BandOption {
+    pub const ALL: [Self; 6] = [Self::Compact, Self::Artwork, Self::Artist, Self::Shuffle, Self::Repeat, Self::Volume];
+    pub fn label(self) -> &'static str {
+        match self { Self::Compact => "Compact mode", Self::Artwork => "Artwork", Self::Artist => "Artist",
+            Self::Shuffle => "Shuffle button", Self::Repeat => "Repeat button", Self::Volume => "Volume / mute" }
+    }
+    pub fn key(self) -> &'static str {
+        match self { Self::Compact => "BandCompact", Self::Artwork => "BandArtwork", Self::Artist => "BandArtist",
+            Self::Shuffle => "BandShuffle", Self::Repeat => "BandRepeat", Self::Volume => "BandVolume" }
+    }
 }
 
 /// The choices in Settings, as last read or set.
@@ -564,12 +583,24 @@ pub struct Flags {
     pub theme: u8,
     /// The widget shows the song's name and artist (else only the cover and buttons).
     pub band_text: bool,
+    pub band_options: [bool; 6],
     pub band_scroll: bool,
     pub band_progress: bool,
     pub song_covers: bool,
     pub motion: bool,
     pub lyrics: bool,
     pub glass: bool,
+}
+
+impl Flags {
+    pub fn band_option(&self, option: BandOption) -> bool { self.band_options[option as usize] }
+    pub fn band_style(&self, light: bool, muted: bool) -> crate::band::Style {
+        use BandOption::*;
+        crate::band::Style { light, text: self.band_text, artist: self.band_option(Artist),
+            artwork: self.band_option(Artwork), progress: self.band_progress, scroll: self.band_scroll,
+            compact: self.band_option(Compact), shuffle: self.band_option(Shuffle), repeat: self.band_option(Repeat),
+            volume: self.band_option(Volume), muted }.effective()
+    }
 }
 
 struct QueueKey{
@@ -647,7 +678,7 @@ pub struct Ui {
     /// The keyboard was used last, so the focus ring shows (a click hides it).
     pub keyboard: bool,
     // Bounded visual state: setting switches, a segmented choice, and outgoing pointer fills.
-    switches: [Tween; 9],
+    switches: [Tween; 15],
     fills: Fills<Act>,
     screen: Option<(View, bool, bool)>,
     screen_fade: Tween,
@@ -740,7 +771,7 @@ impl Ui {
             pressed: None,
             focus: None,
             keyboard: false,
-            switches: [flags.glass, flags.band_text, flags.band_progress, flags.startup, flags.keys, flags.band_scroll, flags.song_covers, flags.motion, flags.lyrics].map(|on| Tween::at(f32::from(u8::from(on)))),
+            switches: Self::switch_targets_for(&flags).map(Tween::at),
             fills: Fills::default(),
             screen: None,
             screen_fade: Tween::at(1.0),
@@ -1249,7 +1280,7 @@ impl Ui {
             Act::SearchBox => (s(self.search_label()), Text, Some(self.search.field.text())),
             Act::ClearSearch => (s("Clear search"), Button, None),
             Act::Settings => (s("Settings"), Button, None),
-            Act::SettingsSection(section) => (s(match section { Section::General=>"General", Section::Appearance=>"Appearance", Section::Account=>"Account" }), Choice(self.section==section), None),
+            Act::SettingsSection(section) => (s(match section { Section::General=>"General", Section::Appearance=>"Appearance", Section::Account=>"Account", Section::Taskbar=>"Taskbar" }), Choice(self.section==section), None),
             Act::PlaylistsTab => (s("Playlists"), Choice(self.view==View::Main), None),
             Act::ThemeMenu => (s("Theme"), Menu(self.theme_open), Some(s(["System", "Light", "Dark", "AMOLED"][self.flags.theme.min(3) as usize]))),
             Act::Theme(i) => {
@@ -1259,6 +1290,7 @@ impl Ui {
             Act::Glass if self.flags.theme == 3 => (s("Glass"), DisabledToggle(false), None),
             Act::Glass => (s("Glass"), Toggle(self.flags.glass), None),
             Act::BandText => (s("Song title"), Toggle(self.flags.band_text), None),
+            Act::BandOption(option) => (s(option.label()), Toggle(self.flags.band_option(option)), None),
             Act::BandScroll => (s("Scroll title"), Toggle(self.flags.band_scroll), None),
             Act::BandProgress => (s("Progress line"), Toggle(self.flags.band_progress), None),
             Act::SongCovers => (s("Song covers"), Toggle(self.flags.song_covers), None),
@@ -1503,8 +1535,13 @@ impl Ui {
         self.switches = self.switch_targets().map(Tween::at);
     }
 
-    fn switch_targets(&self) -> [f32; 9] {
-        [self.flags.glass, self.flags.band_text, self.flags.band_progress, self.flags.startup, self.flags.keys, self.flags.band_scroll, self.flags.song_covers, self.flags.motion, self.flags.lyrics].map(|on| f32::from(u8::from(on)))
+    fn switch_targets(&self) -> [f32; 15] { Self::switch_targets_for(&self.flags) }
+
+    fn switch_targets_for(flags: &Flags) -> [f32; 15] {
+        let [compact, artwork, artist, shuffle, repeat, volume] = flags.band_options;
+        [flags.glass, flags.band_text, flags.band_progress, flags.startup, flags.keys, flags.band_scroll,
+            flags.song_covers, flags.motion, flags.lyrics, compact, artwork, artist, shuffle, repeat, volume]
+            .map(|on| f32::from(u8::from(on)))
     }
 
     fn switch_value(&self, act: Act) -> f32 {
@@ -1518,6 +1555,7 @@ impl Ui {
             Act::SongCovers => 6,
             Act::MotionEffects => 7,
             Act::LyricsEnabled => 8,
+            Act::BandOption(option) => 9 + option as usize,
             _ => return 0.0,
         };
         self.switches[i].value()
@@ -1525,7 +1563,7 @@ impl Ui {
 
     #[cfg(debug_assertions)]
     pub fn motion_probe(&self) -> ([f32;9], f32) {
-        (self.switches.map(|v|v.value()), self.hover.map_or(0.0, |a| self.fills.value(a)))
+        (std::array::from_fn(|i| self.switches[i].value()), self.hover.map_or(0.0, |a| self.fills.value(a)))
     }
 
     /// Retarget only on an actual change. No polling, no allocation, no frame requested at rest.
@@ -2842,7 +2880,7 @@ impl Ui {
         self.button(p,t,back,Act::Back,true);
         p.menu_icon(Icon::Back,back.left+15.5,35.0,16.0,t.text);
         p.text("Settings",Font::MenuHeading,rect(43.0,17.0,130.0,36.0),t.text,Align::Left,true);
-        for (i,(section,label)) in [(Section::General,"General"),(Section::Appearance,"Appearance"),(Section::Account,"Account")].into_iter().enumerate(){
+        for (i,(section,label)) in [(Section::General,"General"),(Section::Appearance,"Appearance"),(Section::Account,"Account"),(Section::Taskbar,"Taskbar")].into_iter().enumerate(){
             let r=rect(17.0,66.0+i as f32*40.0,148.0,36.0);
             let act=Act::SettingsSection(section);
             if self.section==section {p.fill(r,11.0,selection(t),1.0);}
@@ -2861,20 +2899,25 @@ impl Ui {
         let general=[("Run at startup",Act::Startup),("Media keys",Act::MediaKeys),("Lyrics",Act::LyricsEnabled),("Shortcuts",Act::Shortcuts)];
         let appearance=[("Theme",Act::ThemeMenu),("Glass",Act::Glass),("Song title",Act::BandText),("Scroll title",Act::BandScroll),("Progress line",Act::BandProgress),("Song covers",Act::SongCovers),("Motion effects",Act::MotionEffects)];
         let account=[("Spotify setup",Act::SpotifySetup),("Sign out",Act::SignOut)];
+        let taskbar=[("Compact mode",Act::BandOption(BandOption::Compact)),("Artwork",Act::BandOption(BandOption::Artwork)),
+            ("Song title",Act::BandText),("Artist",Act::BandOption(BandOption::Artist)),("Scroll title",Act::BandScroll),
+            ("Progress line",Act::BandProgress),("Shuffle button",Act::BandOption(BandOption::Shuffle)),
+            ("Repeat button",Act::BandOption(BandOption::Repeat)),("Volume / mute",Act::BandOption(BandOption::Volume))];
         let rows:&[(&str,Act)]=match self.section {
-            Section::General=>&general,Section::Appearance=>&appearance,Section::Account=>&account,
+            Section::General=>&general,Section::Appearance=>&appearance,Section::Account=>&account,Section::Taskbar=>&taskbar,
         };
+        let row_h = if self.section == Section::Taskbar { 33.0 } else { 46.0 };
         for (i,&(label,act)) in rows.iter().enumerate(){
             if act==Act::SignOut && !self.account(){continue}
-            let r=rect(card.left+8.0,card.top+5.0+i as f32*46.0,card.right-card.left-16.0,46.0);
+            let r=rect(card.left+8.0,card.top+5.0+i as f32*row_h,card.right-card.left-16.0,row_h);
             let disabled=act==Act::Glass && self.flags.theme==3;
             if !disabled{self.wash(p,t,r,act);}
             self.add(r,act);
             let left=r.left+10.0;
             let end=r.right-10.0;
-            p.text(label,Font::MenuBody,rect(left,r.top,end-left-116.0,46.0),if disabled{t.faint}else{t.text},Align::Left,true);
+            p.text(label,Font::MenuBody,rect(left,r.top,end-left-116.0,row_h),if disabled{t.faint}else{t.text},Align::Left,true);
             if act.setting_switch(){
-                switch(p,t,end,r.top+23.0,if disabled{0.0}else{self.switch_value(act)});
+                switch(p,t,end,r.top+row_h/2.0,if disabled{0.0}else{self.switch_value(act)});
             }else{
                 if act==Act::ThemeMenu{
                     let name=["System","Light","Dark","AMOLED"][self.flags.theme.min(3) as usize];
@@ -2882,6 +2925,10 @@ impl Ui {
                 }
                 p.text("›",Font::MenuBody,rect(end-12.0,r.top,12.0,46.0),t.muted,Align::Right,true);
             }
+        }
+        if self.section == Section::Taskbar && self.flags.band_option(BandOption::Compact) {
+            p.text("Custom layout restored when compact mode is off.",Font::MenuSmall,
+                rect(card.left+18.0,card.bottom-32.0,card.right-card.left-36.0,24.0),t.muted,Align::Left,true);
         }
     }
 

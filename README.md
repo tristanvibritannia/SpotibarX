@@ -16,6 +16,7 @@ A small native implementation of a Spotify player within the Windows taskbar, wr
 - Mini queue
 - Optionally display synchronized lyrics
 - Themes and customizable key-bindings
+- Optional compact taskbar mode and individually configurable artwork, text, progress and playback buttons
 - No 'telemetry' or extra software requirements
 
 ## Installation
@@ -31,6 +32,8 @@ A small native implementation of a Spotify player within the Windows taskbar, wr
 6. In Spotify, choose the SpotibarX device on the same local network. SpotibarX confirms the playback connection before reporting setup complete.
 
 Already configured? SpotibarX continues using your existing saved credentials. Open Settings → Account → Spotify setup to repair or change the configuration.
+
+Open Settings → Taskbar to customize the widget. Compact mode temporarily hides artwork, text, progress and optional controls, leaving the open-player button and essential playback controls. Your custom choices are restored when compact mode is disabled. The optional volume button mutes/restores volume; scrolling over the taskbar player still adjusts it.
 
 Note: Soloist must be obtained separately, and the associated executable is unsigned. Updates should be obtained via GitHub Releases.
 

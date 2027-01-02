@@ -54,6 +54,7 @@ export function suite({ browser: wantBrowser = false, taskbar = false } = {}) {
     s.play = null;
     s.pendingShuffle = undefined;
     s.devices.clear();
+    s.soloistCovers = {};
     s.soloistLoggedIn = true;
     if (taskbar) ctx.taskbar = await ctx.driver.cmd('taskbar');
   }));

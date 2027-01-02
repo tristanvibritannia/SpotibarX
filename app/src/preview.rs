@@ -327,6 +327,7 @@ fn playing(paused: bool) -> Playing {
         from: String::new(),
         details_pending: false,
         img: "sample:list0".into(),
+        ..Default::default()
     }
 }
 

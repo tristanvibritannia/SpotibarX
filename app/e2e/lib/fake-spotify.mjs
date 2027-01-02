@@ -131,6 +131,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
     lags: [],
     requests: [],
     devices: new Map(),
+    soloistCovers: {},
     soloistLoggedIn: true, // null: a control socket that never returns auth_state
     play: null,
   };
@@ -560,7 +561,7 @@ export async function startFakeSpotify({ certDir, clientId }) {
       const tr=current();
       emit({ type:'playback_state', status: !tr ? 'idle' : s.play.paused ? 'paused' : 'playing', is_active: !!tr,
         item:tr && {uri:tr.uri,decorations:{identity:{name:tr.name},playback:{duration_ms:tr.duration_ms},
-          creators:tr.artists.map(a=>({entity:{decorations:{identity:a}}})),parent:{entity:{decorations:{identity:{name:tr.album?.name||""}}}},visual_identity:{cover:tr.album?.images||[]}}},
+          creators:tr.artists.map(a=>({entity:{decorations:{identity:a}}})),parent:{entity:{decorations:{identity:{name:tr.album?.name||""}}}},visual_identity:{cover:s.soloistCovers[tr.uri] ?? tr.album?.images ?? []}}},
         context:sdkState()?.context,position:{position_ms:position()},options:{shuffle:s.play?.shuffle,repeat:s.play?.repeat} });
     };
     const authState = () => {

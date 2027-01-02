@@ -329,6 +329,49 @@ test('a Web API sign-in Spotify keeps turning down says so and can be tried agai
   await waitPlayback(p => !p.paused, 'playback to start after Retry');
 });
 
+test('HD artwork survives Soloist thumbnail updates and same-song replay, even after a failed upgrade', async () => {
+  const tr = t.fake.state.lib.tracks.pl0000[0];
+  const low = { url: 'https://i.scdn.co/image/c1001', width: 64, height: 64 };
+  const hd = { url: 'https://i.scdn.co/image/c1002', width: 640, height: 640 };
+  tr.album.images = [hd, low];
+  t.fake.state.soloistCovers[tr.uri] = [low];
+  const app = await signedInWithDevice({ BandArtwork: 0 });
+  const painted = async i => {
+    const [rgb] = await app.pixels([60, 60]);
+    const expected = [40 + (i * 53) % 200, 80 + (i * 31) % 160, 160];
+    return rgb.every((v, j) => Math.abs(v - expected[j]) <= 2);
+  };
+  const release = t.fake.hold('GET', '/v1/tracks/t0x0');
+  t.fake.fail('GET', '/image/c1002', 503);
+  try {
+    await app.press('Playlist 1, 5 songs');
+    await app.press('Song 1.1 by Artist 1');
+    await app.waitFor('Song 1.1 by Artist 1, playing');
+    await until(() => painted(1001), 'thumbnail to be painted');
+  } finally { release(); }
+  await until(() => t.fake.find('GET', '/image/c1002').length, 'HD upgrade attempt');
+  await until(() => painted(1001), 'thumbnail retained during failed upgrade');
+  await until(() => painted(1002), 'HD retry to be painted');
+  await app.press(ID.toggle);
+  await waitPlayback(p => p.paused, 'pause with thumbnail-only playback state');
+  await app.waitName(ID.toggle, 'Play');
+  assert.ok(await painted(1002), 'HD retained on pause');
+  await app.press(ID.toggle);
+  await waitPlayback(p => !p.paused, 'resume with thumbnail-only playback state');
+  await app.waitName(ID.toggle, 'Pause');
+  assert.ok(await painted(1002), 'HD retained on resume');
+  await app.press('Song 1.1 by Artist 1, playing');
+  await new Promise(r => setTimeout(r, 350));
+  assert.ok(await painted(1002), 'HD retained when the same song is selected');
+  assert.equal(t.fake.find('GET', '/image/c1002').length, 2, 'only one retry');
+  await app.press(ID.next);
+  await app.waitFor('Song 1.2 by Artist 2, playing');
+  await until(() => painted(0), 'new track artwork to replace the old');
+  t.fake.sendAsPage({ t: 'trackCover', uri: tr.uri, img: hd.url, img_side: 640 });
+  await new Promise(r => setTimeout(r, 200));
+  assert.ok(await painted(0), 'late metadata for the old track ignored');
+});
+
 test('a cover message whose size and picture don’t match is refused, and SpotibarX carries on', async () => {
   // Cover messages are untrusted. A picture this wide has more bytes than a 32-bit number
   // counts, which once passed for none. Exercise the same bounds on the currently playing song's cover.

@@ -330,7 +330,7 @@ pub struct Band {
     /// Drawing surface, kept between frames: a DIB section, its DC and a Direct2D target on it.
     surface: Option<Surface>,
     /// The cover drawn last, as a bitmap for `surface`.
-    cover: Option<(String, ID2D1Bitmap)>,
+    cover: Option<(String, u32, ID2D1Bitmap)>,
 }
 
 /// The main taskbar.
@@ -1077,11 +1077,11 @@ impl Band {
             let url = &shown.img;
             if !style.artwork {
                 self.cover = None;
-            } else if !self.cover.as_ref().is_some_and(|(u, _)| u == url) {
-                self.cover = cover_px.and_then(|(size, px)| gfx::bitmap(rt, size, px)).map(|b| (url.clone(), b));
+            } else if !self.cover.as_ref().is_some_and(|(u, s, _)| u == url && cover_px.is_none_or(|(size, _)| size == *s)) {
+                self.cover = cover_px.and_then(|(size, px)| gfx::bitmap(rt, size, px).map(|b| (url.clone(), size, b)));
             }
             if let Ok(p) = Paint::new(rt, g) {
-                let cover = self.cover.as_ref().filter(|(u, _)| u == url).map(|(_, b)| b);
+                let cover = self.cover.as_ref().filter(|(u, _, _)| u == url).map(|(_, _, b)| b);
                 let look = Look { style, mode: self.mode, liked: self.liked, fills: self.fills, chip_fill: self.chip_fill.value(), dragging };
                 let title_frame = scroll.and_then(|(offset, _)| self.marquee.line.as_ref().map(|line| (line, offset)));
                 paint(&p, &look, now, cover, &title, &shown.sub, w, h, title_frame);

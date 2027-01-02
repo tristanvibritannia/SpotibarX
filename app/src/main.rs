@@ -174,7 +174,6 @@ struct App {
     /// At most one metadata fallback request per active track.
     cover_lookup: String,
     // A cached playlist thumbnail is only a placeholder in the expanded player.
-    cover_thumbnail: bool,
     lyric_key: Option<lyrics::Key>,
     lyric_request: Option<std::sync::mpsc::Receiver<(lyrics::Key, lyrics::Result)>>,
     lyric_retry: Option<Instant>,
@@ -1074,7 +1073,7 @@ fn lyrics_ready(app: &mut App) {
 fn lookup_playing_track(app: &mut App) {
     let n=&app.ui.now;
     if n.active && n.uri != app.cover_lookup && n.uri.starts_with("spotify:track:") &&
-        ((n.img.is_empty() && (panel_visible(app) || !n.paused && app.band.is_some())) || panel_visible(app) && (app.cover_thumbnail || app.ui.add_to().is_some() || app.ui.view == View::Lyrics && n.album_name.is_empty())) &&
+        ((n.img.is_empty() && (panel_visible(app) || !n.paused && app.band.is_some() && app.ui.flags.band_style(app.taskbar_light, app.ui.volume <= 0.001).artwork)) || panel_visible(app) && (n.art_quality.needs_lookup((panel::COVER * app.ui.scale).ceil() as u64) || app.ui.add_to().is_some() || app.ui.view == View::Lyrics && n.album_name.is_empty())) &&
         engine::try_send(format!(r#"{{"t":"trackCover","uri":{}}}"#,js(&n.uri))) {
         app.cover_lookup.clone_from(&n.uri);
         app.ui.now.details_pending=true;
@@ -1154,7 +1153,7 @@ fn know_songs(app: &mut App) {
 /// two while the audio loads). Spotify's next state replaces this guess.
 fn show_playing(app: &mut App, ctx: &str, tr: &Track) {
     let now = &mut app.ui.now;
-    if now.uri != tr.uri { app.cover_lookup.clear(); now.details_pending=false; }
+    if now.uri != tr.uri { app.cover_lookup.clear(); now.details_pending=false; now.reset_art(); }
     now.active = true;
     now.paused = false;
     now.pos_ms = 0.0;
@@ -1166,8 +1165,8 @@ fn show_playing(app: &mut App, ctx: &str, tr: &Track) {
     now.uri = tr.uri.clone();
     now.from.clear();
     now.ctx = ctx.to_string();
-    now.img = tr.img.clone();
-    app.cover_thumbnail = true;
+    let ready = app.ui.images.get(&now.img).is_some_and(|i| !i.px.is_empty());
+    now.offer_art(tr.img.clone(), Default::default(), ready);
     tidy_art(app);
     app.ahead.uri = Some(tr.uri.clone());
     app.ahead.touch();
@@ -1644,6 +1643,13 @@ fn toggle_panel(app: &mut App) {
 
 // ---- The taskbar widget -------------------------------------------------------------------------
 
+fn displayed_band_art(app: &App, shown: &mut band::Shown) {
+    if shown.mode == band::Mode::Song && !app.ui.images.get(&shown.img).is_some_and(|i| !i.px.is_empty())
+        && app.ui.images.get(&app.ui.now.art_fallback).is_some_and(|i| !i.px.is_empty()) {
+        shown.img.clone_from(&app.ui.now.art_fallback);
+    }
+}
+
 fn band_shows(app: &App) -> band::Shown {
     band::shown(&app.ui.now, app.last.as_ref(), !app.ui.library())
 }
@@ -1689,10 +1695,11 @@ fn sync_band(app: &mut App) {
             b.relayout();
         }
     }
-    let shown = band_shows(app);
+    let mut shown = band_shows(app);
     let px = (COVER_DIP * app.band.as_ref().map_or(1.0, |b| b.scale())).ceil() as u32;
     let style = app.ui.flags.band_style(app.taskbar_light, app.ui.volume <= 0.001);
     if style.artwork { app.ui.request_cover_priority(&shown.img, px, true); }
+    displayed_band_art(app, &mut shown);
     let cover = app.ui.images.get(&shown.img).filter(|i| !i.px.is_empty()).map(|i| (i.size, i.px.as_slice()));
     if let Some(b) = app.band.as_mut() {
         b.update(&app.gfx, &app.ui.now, &shown, cover, style);
@@ -1725,7 +1732,8 @@ fn sync_band_timer(app: &mut App) {
 
 /// An animation frame never runs placement, UI Automation, or image requests.
 fn redraw_band(app: &mut App) {
-    let shown = band_shows(app);
+    let mut shown = band_shows(app);
+    displayed_band_art(app, &mut shown);
     let cover = app.ui.images.get(&shown.img).filter(|i| !i.px.is_empty()).map(|i| (i.size, i.px.as_slice()));
     if let Some(b) = app.band.as_mut() {
         let style = app.ui.flags.band_style(app.taskbar_light, app.ui.volume <= 0.001);
@@ -1969,8 +1977,8 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     }
 }
 
-fn cover_failed(app: &mut App, url: &str) {
-    let retry=if let Some(i)=app.ui.images.get_mut(url).filter(|i|i.px.is_empty()){
+fn cover_failed(app: &mut App, url: &str, size: u32) {
+    let retry=if let Some(i)=app.ui.images.get_mut(url).filter(|i|i.requested == size && (i.px.is_empty() || i.size < size)){
         i.failed=Some(Instant::now());
         i.attempts<2
     }else{false};
@@ -1982,7 +1990,7 @@ fn cover_failed(app: &mut App, url: &str) {
 fn flush_images(app: &mut App) {
     for (url, size, urgent) in std::mem::take(&mut app.ui.want) {
         if let Err(url) = engine::request_image(url, size, urgent) {
-            cover_failed(app, &url);
+            cover_failed(app, &url, size);
         }
     }
     if app.ui.images.len() > COVERS_KEPT { tidy_art(app); }
@@ -1992,22 +2000,20 @@ fn flush_images(app: &mut App) {
 fn on_cover(app: &mut App, key: &str, size: u32, pixels: Vec<u8>) {
     let Some(img) = app.ui.images.get_mut(key) else { return };
     if covers::pixel_bytes(size) != Some(pixels.len()) {
-        if img.px.is_empty() {
-            cover_failed(app, key);
-            invalidate(app.panel);
-        }
+        cover_failed(app, key, size);
+        invalidate(app.panel);
         return;
     }
     if !img.px.is_empty() && img.size > size { return; }
     img.size = size;
     img.px = pixels;
     img.bmp = None;
-    img.failed = None;
+    if size >= img.requested { img.failed = None; }
     invalidate(app.panel);
-    if app.ui.images.len() > COVERS_KEPT || app.ui.images.values().map(|i| i.px.len()).sum::<usize>() > 4 * 1024 * 1024 {
+    if key == app.ui.now.img && !app.ui.now.art_fallback.is_empty() || app.ui.images.len() > COVERS_KEPT || app.ui.images.values().map(|i| i.px.len()).sum::<usize>() > 4 * 1024 * 1024 {
         tidy_art(app);
     }
-    if key == band_shows(app).img {
+    if key == band_shows(app).img || key == app.ui.now.art_fallback {
         sync_band(app);
     }
 }
@@ -2440,13 +2446,15 @@ fn on_engine(app: &mut App, raw: &str) {
                 n.name = text(&v, "name");
                 n.artists = text(&v, "artists");
                 let uri = text(&v, "uri");
-                if n.uri != uri { app.cover_lookup.clear(); n.album_name.clear(); }
+                if n.uri != uri { app.cover_lookup.clear(); n.album_name.clear(); n.reset_art(); }
                 if let Some(album) = v.get("album_name").and_then(Value::str).filter(|s|lyrics::metadata_ok(s)) { n.album_name = album.to_owned(); }
                 let img = text(&v, "img");
-                if covers::valid_url(&img) { n.img = img; app.cover_thumbnail = false; }
-                else if n.uri != uri {
-                    app.cover_thumbnail = true;
-                    n.img = app.ui.tracks.values().flat_map(|t| &t.items).find(|t| t.uri == uri).map_or_else(String::new, |t| t.img.clone());
+                if covers::valid_url(&img) {
+                    let ready = app.ui.images.get(&n.img).is_some_and(|i| !i.px.is_empty());
+                    n.offer_art(img, covers::Quality::playback(spotify::num(&v, "img_side")), ready);
+                } else if n.uri != uri {
+                    let thumbnail = app.ui.tracks.values().flat_map(|t| &t.items).find(|t| t.uri == uri).map_or_else(String::new, |t| t.img.clone());
+                    n.offer_art(thumbnail, Default::default(), false);
                 }
                 if n.uri != uri { n.from.clear(); n.details_pending=false; }
                 n.uri = uri;
@@ -2486,9 +2494,8 @@ fn on_engine(app: &mut App, raw: &str) {
             if app.ui.now.active && app.ui.now.uri == text(&v,"uri") {
                 app.ui.now.details_pending=false;
                 if let Some(album) = v.get("album_name").and_then(Value::str).filter(|s|lyrics::metadata_ok(s)) { app.ui.now.album_name = album.to_owned(); }
-                if (app.ui.now.img.is_empty() || app.cover_thumbnail) && covers::valid_url(&url) {
-                    app.ui.now.img = url;
-                    app.cover_thumbnail = false;
+                let ready = app.ui.images.get(&app.ui.now.img).is_some_and(|i| !i.px.is_empty());
+                if app.ui.now.offer_art(url, covers::Quality::metadata(spotify::num(&v, "img_side")), ready) {
                     tidy_art(app);
                 }
                 let from=text(&v,"from");
@@ -3638,7 +3645,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                             // Not placed yet: past the grace time the tray icon stands in.
                             sync_band(a);
                         }
-                        if watch && a.ui.images.get(&band_shows(a).img).is_some_and(|i| i.failed.is_some_and(|t| t.elapsed() > Duration::from_secs(5))) { sync_band(a); }
+                        if watch && a.ui.flags.band_style(a.taskbar_light, a.ui.volume <= 0.001).artwork && a.ui.images.get(&band_shows(a).img).is_some_and(|i| i.attempts<2 && i.failed.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) && (i.px.is_empty() || i.requested <= (COVER_DIP * a.band.as_ref().map_or(1.0, |b| b.scale())).ceil() as u32)) { sync_band(a); }
                     });
                 }
                 LRESULT(0)
@@ -4271,7 +4278,6 @@ fn main() {
             taskbar_light: light,
             last: store::LastPlayed::load(),
             cover_lookup: String::new(),
-            cover_thumbnail: false,
             lyric_key: None,
             lyric_request: None,
             lyric_retry: None,

@@ -475,11 +475,12 @@ impl Api{
         let track=self.read(&format!("/v1/tracks/{id}"))?;
         let original=text(get(&track,"linked_from"),"uri");
         let art = crate::covers::player_art(get(get(&track, "album"), "images").array());
+        let (url, side) = art.map_or(("", 0), |a| (a.url, a.side));
         let album=get(&track,"album");
         let artist=get(&track,"artists").array().first().unwrap_or(&Value::Null);
         let title=get(album,"name").str().filter(|s|crate::lyrics::metadata_ok(s)).unwrap_or("");
-        Ok(format!(r#"{{"t":"trackCover","uri":{},"img":{},"from":{},"album_name":{},"album":{},"artist":{},"artist_name":{}}}"#,
-            js(uri),js(art.unwrap_or_default()),js(if track_uri(&original){&original}else{""}),
+        Ok(format!(r#"{{"t":"trackCover","uri":{},"img":{},"img_side":{side},"from":{},"album_name":{},"album":{},"artist":{},"artist_name":{}}}"#,
+            js(uri),js(url),js(if track_uri(&original){&original}else{""}),
             js(title),js(&text(album,"id")),js(&text(artist,"id")),js(&text(artist,"name"))))
     }
     pub fn browse(&mut self,m:&Value)->Result<String,u32>{

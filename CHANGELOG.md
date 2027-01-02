@@ -2,7 +2,11 @@ Release History
 
 Detailed information about the features and functionality included in previous releases (newest first)
 
-[3.4.0] - Unreleased
+[3.4.1] - 2027-01-02
+
+Current-track artwork retains the best available source through Soloist playback updates. Already decoded artwork stays visible while a sharper cover loads, and a failed upgrade receives one bounded retry. Taskbar bitmap caching respects decoded size changes, including DPI changes.
+
+[3.4.0] - 2027-01-01
 
 Decoded artwork passes directly to the native UI, avoiding Base64 conversion and JSON parsing. Reading a cached playlist validates the requested rows without rebuilding unrelated lists, preserving account binding, expiry and cache limits.
 

@@ -35,7 +35,7 @@ const SONG_ROW: f32 = 46.0;
 const HEAD_ROW: f32 = 25.0;
 pub const SEARCH_MIN: usize = 2;
 pub const OWN_SHOWN: usize = 3;
-const COVER: f32 = 196.0;
+pub const COVER: f32 = 196.0;
 const PLAY: f32 = 48.0;
 const CTRL: f32 = 44.0;
 const POP_W: f32 = 220.0;
@@ -489,6 +489,8 @@ pub struct Playing {
     /// A metadata response is pending; don't offer to add a potential regional duplicate yet.
     pub details_pending: bool,
     pub img: String,
+    pub art_quality: crate::covers::Quality,
+    pub art_fallback: String,
 }
 
 impl Default for Playing {
@@ -509,11 +511,33 @@ impl Default for Playing {
             from: String::new(),
             details_pending: false,
             img: String::new(),
+            art_quality: Default::default(),
+            art_fallback: String::new(),
         }
     }
 }
 
 impl Playing {
+    pub fn reset_art(&mut self) {
+        self.img.clear();
+        self.art_fallback.clear();
+        self.art_quality = Default::default();
+    }
+
+    /// Never downgrade a cover during a track; retain a decoded thumbnail while upgrading.
+    pub fn offer_art(&mut self, url: String, quality: crate::covers::Quality, current_ready: bool) -> bool {
+        if !crate::covers::valid_url(&url) { return false; }
+        if url == self.img {
+            self.art_quality.merge_same(quality);
+            return false;
+        }
+        if !self.img.is_empty() && !quality.better_than(self.art_quality) { return false; }
+        if current_ready || self.art_fallback.is_empty() { self.art_fallback = std::mem::take(&mut self.img); }
+        self.img = url;
+        self.art_quality = quality;
+        true
+    }
+
     pub fn position(&self, now: Instant) -> f64 {
         let run = if self.paused { 0.0 } else { now.saturating_duration_since(self.at).as_secs_f64() * 1000.0 };
         (self.pos_ms + run).clamp(0.0, self.dur_ms.max(0.0))
@@ -1009,7 +1033,10 @@ impl Ui {
         } else if visible && self.flags.song_covers && matches!(self.view, View::Playlist(_) | View::Recent) {
             keep.extend(self.songs_in_view().filter_map(|at| self.open_songs().get(self.song_at(at))).map(|t|t.img.clone()));
         }
-        self.images.retain(|url, _| *url == self.now.img || url == last || keep.contains(url));
+        if self.images.get(&self.now.img).is_some_and(|i| !i.px.is_empty()) {
+            self.now.art_fallback.clear();
+        }
+        self.images.retain(|url, _| *url == self.now.img || *url == self.now.art_fallback || url == last || keep.contains(url));
     }
 
     /// Whether there is anything to search: the library, or songs in the playlist open.
@@ -1737,19 +1764,22 @@ impl Ui {
     pub fn request_cover_priority(&mut self, url: &str, px: u32, urgent: bool) {
         if !crate::covers::valid_url(url) { return; }
         let px=px.clamp(16, if urgent { COVER_MAX } else { 256 });
-        let upgrade=self.images.get(url).is_some_and(|i| urgent && px>i.requested && px>i.size && px>=184);
-        if upgrade {
-            if let Some(i)=self.images.get_mut(url) { i.requested=px; i.urgent=true; }
-            self.want.push((url.to_string(),px,true));
-            return;
+        let mut target = px;
+        if let Some(i) = self.images.get_mut(url) {
+            let upgrade = urgent && px > i.requested && px > i.size;
+            let retry = i.attempts < 2 && i.failed.is_some_and(|t| t.elapsed() >= COVER_RETRY)
+                && i.size < i.requested && (i.px.is_empty() || px >= i.requested);
+            let promote = urgent && !i.urgent && i.px.is_empty();
+            if !upgrade && !retry && !promote { return; }
+            target = target.max(i.requested);
+            i.requested = target;
+            i.urgent |= urgent;
+            i.attempts = if upgrade { 1 } else { i.attempts.saturating_add(1) };
+            i.failed = None;
+        } else {
+            self.images.insert(url.to_string(), Img { urgent, attempts: 1, requested: target, ..Default::default() });
         }
-        let request = self.images.get(url).is_none_or(|i| i.px.is_empty() &&
-            (i.attempts < 2 && i.failed.is_some_and(|t| t.elapsed() >= COVER_RETRY) || urgent && !i.urgent));
-        if request {
-            let attempts = self.images.get(url).map_or(1, |i| i.attempts.saturating_add(1));
-            self.images.insert(url.to_string(), Img { urgent, attempts, requested:px, ..Default::default() });
-            self.want.push((url.to_string(), px, urgent));
-        }
+        self.want.push((url.to_string(), target, urgent));
     }
 
     /// The cover for `url` drawn `dip` units wide, once it has arrived.
@@ -2615,7 +2645,12 @@ impl Ui {
         let off = |c: Rgb| if live { c } else { c.mix(t.dock, 0.55) };
         let cover = rect(PLAYER_LEFT,17.0,COVER,COVER);
         let img=self.now.img.clone();
-        match self.image(p,&img,COVER).filter(|_|live) {
+        let art = self.image(p,&img,COVER).or_else(|| {
+            let fallback = self.now.art_fallback.clone();
+            self.images.get(&fallback).filter(|i| !i.px.is_empty())?;
+            self.image(p,&fallback,COVER)
+        });
+        match art.filter(|_|live) {
             Some(b)=>p.image(&b,cover,16.0),
             None=>{
                 p.fill(cover,16.0,t.track,t.solid);
@@ -3122,6 +3157,52 @@ mod sleep_tests {
         assert!(!ui.needs_liked_page());
         ui.view=View::Main;
         assert!(!ui.needs_liked_page());
+    }
+
+    #[test]
+    fn artwork_keeps_hd_across_playback_updates_and_resets_on_new_track() {
+        use crate::covers::Quality;
+        let low = "https://i.scdn.co/image/low";
+        let high = "https://i.scdn.co/image/high";
+        let mut now = Playing::default();
+        assert!(now.offer_art(low.into(), Quality::playback(64), false));
+        assert!(now.art_quality.needs_lookup(196));
+        assert!(now.offer_art(high.into(), Quality::metadata(640), true));
+        assert_eq!(now.art_fallback, low);
+        assert!(!now.offer_art(low.into(), Quality::playback(64), false));
+        assert!(!now.offer_art(low.into(), Quality::playback(0), true));
+        assert!(!now.offer_art(low.into(), Quality::default(), true));
+        assert!(!now.offer_art(String::new(), Quality::playback(640), true));
+        assert_eq!(now.img, high);
+        assert!(!now.art_quality.needs_lookup(392));
+        now.reset_art();
+        assert!(now.art_fallback.is_empty());
+        assert!(now.offer_art(low.into(), Quality::playback(64), false));
+        assert_eq!(now.img, low);
+    }
+
+    #[test]
+    fn failed_upgrade_retries_once_without_discarding_thumbnail() {
+        let mut ui = Ui::new(0.5, Flags::default(), false);
+        let url = "https://i.scdn.co/image/test";
+        ui.request_cover_priority(url, 40, true);
+        let image = ui.images.get_mut(url).unwrap();
+        image.size = 40;
+        image.px = vec![255; 40 * 40 * 4];
+        ui.request_cover_priority(url, 60, true);
+        assert_eq!(ui.want.len(), 2);
+        ui.images.get_mut(url).unwrap().failed = Some(Instant::now() - COVER_RETRY);
+        ui.request_cover_priority(url, 40, true);
+        assert_eq!(ui.want.len(), 2);
+        ui.request_cover_priority(url, 60, true);
+        assert_eq!(ui.want.len(), 3);
+        let image = ui.images.get_mut(url).unwrap();
+        assert_eq!(image.size, 40);
+        assert_eq!(image.px.len(), 40 * 40 * 4);
+        assert_eq!(image.attempts, 2);
+        image.failed = Some(Instant::now() - COVER_RETRY);
+        ui.request_cover_priority(url, 60, true);
+        assert_eq!(ui.want.len(), 3);
     }
 
     #[test]

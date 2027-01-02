@@ -230,7 +230,7 @@ jobs:
     if: >-
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
       ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
-       (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v2.0.0') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.0.0') || github.event.head_commit.message == 'Publish approved SpotibarX v3.1.0' || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.3.0 — guided setup') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.4.0'))))
+       (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v2.0.0') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.0.0') || github.event.head_commit.message == 'Publish approved SpotibarX v3.1.0' || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.3.0 — guided setup') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.4.0') || github.event.head_commit.message == 'Publish approved SpotibarX v3.4.1')))
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
@@ -279,6 +279,9 @@ jobs:
             }
             if ($event.head_commit.message.StartsWith('Publish approved SpotibarX v3.4.0') -and $version -ne '3.4.0') {
               throw 'The approved v3.4.0 release must contain version 3.4.0.'
+            }
+            if ($event.head_commit.message -eq 'Publish approved SpotibarX v3.4.1' -and $version -ne '3.4.1') {
+              throw 'The approved v3.4.1 release must contain version 3.4.1.'
             }
           }
           $tag = "v$version"
@@ -337,6 +340,16 @@ jobs:
           - Customize artwork, song title, artist, scrolling, progress, shuffle, repeat and volume/mute. Compact mode preserves your choices.
           - Faster native artwork handoff and selective cached playlist loading.
           - Existing setup and playback functionality, native rendering and privacy are preserved. No new dependencies or background services.
+
+          $notes
+          "@
+          }
+          if ($version -eq '3.4.1') {
+            $notes = @"
+          - Keep the highest-quality available current-song artwork through subsequent Soloist playback updates and replay.
+          - Retain artwork while upgrading, with one bounded retry if the image download fails.
+          - Refresh the taskbar bitmap when its decoded resolution changes, including display scaling.
+          - Preserve compact mode, taskbar customization, and all existing playback functionality. No new runtime dependencies, background processes or telemetry.
 
           $notes
           "@

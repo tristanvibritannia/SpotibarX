@@ -2,7 +2,7 @@ Release History
 
 Detailed information about the features and functionality included in previous releases (newest first)
 
-[3.5.0] - Unreleased
+[3.5.0] - 2027-01-02
 
 Playback clock corrections no longer trigger whole-widget layout and library work; the existing progress and lyric deadlines continue to follow the real playback position. The flyout progress timer does not run on Settings, and timers are only rearmed when their interval changes.
 

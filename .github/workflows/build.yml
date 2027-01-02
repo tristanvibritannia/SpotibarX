@@ -230,7 +230,7 @@ jobs:
     if: >-
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
       ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
-       (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v2.0.0') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.0.0') || github.event.head_commit.message == 'Publish approved SpotibarX v3.1.0' || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.3.0 — guided setup') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.4.0') || github.event.head_commit.message == 'Publish approved SpotibarX v3.4.1')))
+       (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v2.0.0') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.0.0') || github.event.head_commit.message == 'Publish approved SpotibarX v3.1.0' || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.3.0 — guided setup') || startsWith(github.event.head_commit.message, 'Publish approved SpotibarX v3.4.0') || github.event.head_commit.message == 'Publish approved SpotibarX v3.4.1' || github.event.head_commit.message == 'Publish approved SpotibarX v3.5.0')))
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
@@ -282,6 +282,9 @@ jobs:
             }
             if ($event.head_commit.message -eq 'Publish approved SpotibarX v3.4.1' -and $version -ne '3.4.1') {
               throw 'The approved v3.4.1 release must contain version 3.4.1.'
+            }
+            if ($event.head_commit.message -eq 'Publish approved SpotibarX v3.5.0' -and $version -ne '3.5.0') {
+              throw 'The approved v3.5.0 release must contain version 3.5.0.'
             }
           }
           $tag = "v$version"
@@ -352,6 +355,16 @@ jobs:
           - Preserve compact mode, taskbar customization, and all existing playback functionality. No new runtime dependencies, background processes or telemetry.
 
           $notes
+          "@
+          }
+          if ($version -eq '3.5.0') {
+            $notes = @"
+          - Smarter playback redraws: position-only updates no longer trigger redundant taskbar layout or library work; existing progress and lyric timers remain accurate.
+          - Reuse recently decoded covers in a RAM-only LRU cache capped at 12 entries and 1 MiB of pixels, cleared on sign-out.
+          - Optional automatic GitHub release checks and manual checks in Settings → General. Download and install require confirmation, a verified GitHub release commit and a matching SHA-256 asset digest.
+          - No new runtime dependencies, telemetry, updater service, or permanent background processes.
+
+          Windows x64 CI build. Spotify Soloist is not bundled. The first installation of v3.5.0 is a manual download; the updater can check for future releases.
           "@
           }
           $notes += "`n`nGitHub artifact attestation: verify with gh attestation verify SpotibarX.exe --repo $env:GITHUB_REPOSITORY"

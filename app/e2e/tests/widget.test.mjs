@@ -535,3 +535,29 @@ test('compact mode shrinks the playing widget and restores custom controls; play
   await app.press('Artwork');
   await until(async () => width(await app.placed()) < full, 'artwork hidden and width reduced');
 });
+
+
+test('unchanged position heartbeats do not redraw a static taskbar widget', async () => {
+  const app = await t.start({ signedIn: true, settings: { BandCompact: 1, BandScroll: 0, BandProgress: 0 }, env: { SPOTIBARX_ANIMATIONS: '0' } });
+  await app.placed();
+  await app.waitFor('Playlist 1, 5 songs');
+  await app.press('Playlist 1, 5 songs');
+  await app.press(ID.playAll);
+  await app.waitFor('Song 1.1 by Artist 1, playing');
+  await waitPlayback(p => !p.paused, 'playback');
+  await app.hide();
+  await sleep(600);
+  const count = async () => (await app.driver.cmd('banddrawcount ' + app.pid)).count;
+  const before = await count();
+  for (let i=0;i<30;i++) {
+    t.fake.sendAsPage({t:'position',pos:Math.round(t.fake.playback.position)});
+    await sleep(15);
+  }
+  await sleep(300);
+  const after = await count();
+  console.log(`Static taskbar: ${after-before} redraws for 30 position updates`);
+  assert.ok(after-before <= 2, `unexpected redraws: ${after-before}`);
+  await app.bandPress('Pause');
+  await waitPlayback(p => p.paused, 'pause after position updates');
+  await until(async () => (await count()) > after, 'the real transport change to redraw');
+});

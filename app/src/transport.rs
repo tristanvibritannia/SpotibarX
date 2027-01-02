@@ -149,6 +149,54 @@ pub fn lyrics(path: &str) -> Option<(u32, Vec<u8>, u64)> {
     }
     Some((req.status, bytes, retry))
 }
+/// Only the project's public Releases API and its own assets may be requested.
+/// Redirects are explicitly checked rather than globally enabled in WinHTTP.
+pub fn release_get(path: &str, binary: bool, limit: usize) -> Option<Vec<u8>> {
+    const ROOT: &str = "/repos/tristanvibritannia/SpotibarX/";
+    let route = path.strip_prefix(ROOT)?;
+    let allowed = if binary {
+        route.strip_prefix("releases/assets/").is_some_and(|id| !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()))
+    } else {
+        route == "releases/latest" || route.strip_prefix("commits/v").is_some_and(|v| crate::install::Version::parse(v).is_some())
+    };
+    if !allowed { return None; }
+    let agent = concat!("SpotibarX/", env!("CARGO_PKG_VERSION"));
+    let accept = if binary { "application/octet-stream" } else { "application/vnd.github+json" };
+    let headers = format!("Accept: {accept}\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+    let endpoint = ("api.github.com", 443, agent);
+    #[cfg(debug_assertions)]
+    let (endpoint, headers) = if let Some(port) = fixture() {
+        (("127.0.0.1", port, agent), format!("{headers}X-Fixture-Host: api.github.com\r\n"))
+    } else { (endpoint, headers) };
+    let mut req = open(endpoint, path, "GET", &headers, &[], false)?;
+    if binary && matches!(req.status, 301 | 302 | 303 | 307 | 308) {
+        let mut header = vec![0u16;8192];
+        let mut len = (header.len() * 2) as u32;
+        if unsafe { WinHttpQueryHeaders(req.h.0, 65535, wide("Location").as_ptr(), header.as_mut_ptr().cast(), &mut len, null_mut()) } == 0 { return None; }
+        let location = String::from_utf16_lossy(header.get(..len as usize / 2)?);
+        let (host, tail) = location.trim_matches('\0').strip_prefix("https://")?.split_once('/')?;
+        if !matches!(host, "release-assets.githubusercontent.com" | "objects.githubusercontent.com") { return None; }
+        #[cfg(debug_assertions)]
+        let (endpoint, headers) = if let Some(port) = fixture() {
+            (("127.0.0.1", port, agent), format!("X-Fixture-Host: {host}\r\n"))
+        } else { ((host, 443, agent), String::new()) };
+        #[cfg(not(debug_assertions))]
+        let (endpoint, headers) = ((host, 443, agent), String::new());
+        req = open(endpoint, &format!("/{tail}"), "GET", &headers, &[], false)?;
+    }
+    if req.status != 200 { return None; }
+    let mut out = Vec::new();
+    let mut buf = [0u8;16384];
+    let started = std::time::Instant::now();
+    loop {
+        let mut n = 0;
+        if started.elapsed().as_secs() >= 60 || unsafe { WinHttpReadData(req.h.0, buf.as_mut_ptr(), buf.len() as u32, &mut n) } == 0 { return None; }
+        if n == 0 { return Some(out); }
+        if out.len() + n as usize > limit { return None; }
+        out.extend_from_slice(buf.get(..n as usize)?);
+    }
+}
+
 pub struct Socket { writer:std::sync::Mutex<()>, ws:Owned, _parent:Request }
 // WinHTTP permits one sender and one receiver concurrently. Arc owns the handles until both finish.
 unsafe impl Send for Socket {}

@@ -411,3 +411,21 @@ test('player options expose the custom and end-of-song timer and the active stat
   await app.press('Cancel sleep timer');
   assert.equal((await app.waitFor('Player options')).value,'Off');
 });
+
+
+test('recent decoded playlist covers are reused after closing and reopening the flyout', async () => {
+  const app = await t.start({ signedIn: true });
+  await app.waitFor('Playlist 1, 5 songs');
+  const painted = async () => {
+    const [rgb] = await app.pixels([260, 122]);
+    return rgb.every((v,i)=>Math.abs(v-[40,80,160][i]) <= 2);
+  };
+  await until(painted, 'first playlist cover');
+  const before = t.fake.find('GET','/image/c0').length;
+  assert.ok(before > 0);
+  await app.hide();
+  await app.showAgain();
+  await app.waitFor('Playlist 1, 5 songs');
+  await until(painted, 'reused playlist cover');
+  assert.equal(t.fake.find('GET','/image/c0').length,before);
+});

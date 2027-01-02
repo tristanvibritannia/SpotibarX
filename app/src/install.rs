@@ -129,7 +129,7 @@ pub struct Version(u16, u16, u16);
 
 impl Version {
     /// `1.2.3` or `v1.2.3`; no leading zeros, nothing after.
-    fn parse(text: &str) -> Option<Version> {
+    pub fn parse(text: &str) -> Option<Version> {
         let text = text.strip_prefix('v').unwrap_or(text);
         let mut parts = text.split('.');
         let mut part = || -> Option<u16> {
@@ -144,6 +144,31 @@ impl Version {
     pub fn current() -> Version {
         Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo.toml's version is MAJOR.MINOR.PATCH")
     }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// Install only a strictly newer, already verified download, in the existing install location.
+/// Keep the previous image available if the new process cannot be started.
+pub fn update_and_restart(bytes: &[u8], version: Version) -> Result<(), String> {
+    let target = exe().filter(|_| is_installed()).ok_or("Use the installed copy to update.")?;
+    if version <= Version::current() || file_version(&target) != Some(Version::current()) {
+        return Err("The installed version changed. Check for updates again.".into());
+    }
+    replace(&target, bytes, version)?;
+    let pid = std::process::id().to_string();
+    if std::process::Command::new(&target).args(["--installed", &pid, "--open"]).spawn().is_err() {
+        let (_, old) = side_files(&target);
+        if rename(&old, &target) {
+            return Err("Couldn't start the new version. Your previous version was restored.".into());
+        }
+        return Err("Couldn't start the new version. The previous executable is beside it as spotibarx.exe.old.".into());
+    }
+    Ok(())
 }
 
 /// The file version in an executable's version resource (major, minor and build parts).

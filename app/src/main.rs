@@ -12,6 +12,7 @@ mod engine;
 mod soloist;
 mod soloist_process;
 mod transport;
+mod update;
 mod lyrics;
 mod spotify;
 mod library_cache;
@@ -71,8 +72,11 @@ const WM_QUIT_APP: u32 = WM_APP + 7;
 /// drawing afresh when wParam is 1.
 #[cfg(debug_assertions)]
 const WM_COLOUR: u32 = WM_APP + 11;
+#[cfg(debug_assertions)]
+const WM_DRAW_COUNT: u32 = WM_APP + 17;
 const WM_FRAME: u32 = WM_APP + 14;
 const WM_LYRICS: u32 = WM_APP + 15;
+const WM_UPDATE: u32 = WM_APP + 16;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -173,7 +177,6 @@ struct App {
     last: Option<store::LastPlayed>,
     /// At most one metadata fallback request per active track.
     cover_lookup: String,
-    // A cached playlist thumbnail is only a placeholder in the expanded player.
     lyric_key: Option<lyrics::Key>,
     lyric_request: Option<std::sync::mpsc::Receiver<(lyrics::Key, lyrics::Result)>>,
     lyric_retry: Option<Instant>,
@@ -223,6 +226,10 @@ struct App {
     /// The taskbar widget, while it is switched on.
     band: Option<band::Band>,
     band_timer: bool,
+    tick_interval: Option<u32>,
+    update_request: Option<std::sync::mpsc::Receiver<update::Outcome>>,
+    update_manual: bool,
+    update_notice: bool,
     /// A screen reader has asked for the flyout, so changes are announced to it.
     access_used: bool,
     /// Where Windows was last told the search box's caret is, in the flyout's pixels.
@@ -553,6 +560,10 @@ fn show_panel(app: &mut App) {
     lookup_playing_track(app);
     sync_tick(app);
     schedule_cache_refresh(app);
+    check_update(app, false);
+    if std::mem::take(&mut app.update_notice) && matches!(app.ui.update, update::State::Available(_)) {
+        toast(app, "A new SpotibarX version is available in Settings.");
+    }
     invalidate(app.panel);
 }
 
@@ -652,6 +663,7 @@ fn hide_panel(app: &mut App) {
     app.ui.reset_motion();
     unsafe {
         let _ = KillTimer(Some(app.panel), T_TICK);
+        app.tick_interval = None;
         let _ = KillTimer(Some(app.panel), T_CACHE_REFRESH);
         let _ = KillTimer(Some(app.panel), T_FADE);
         // Only its own: the taskbar widget may hold the mouse, for the drag that closed this.
@@ -877,13 +889,17 @@ fn change_shadow(app: &mut App, w: i32, h: i32, px: &[[u8; 4]]) {
 }
 
 /// Keeps the progress ticking only while it can be seen and is moving.
-fn sync_tick(app: &App) {
-    unsafe {
-        let progress=app.ui.now.active && !app.ui.now.paused || app.ui.playlists_retry_at.is_some_and(|t|t>Instant::now());
-        if panel_visible(app) && (progress || app.ui.sleep_until.is_some()) {
-            SetTimer(Some(app.panel), T_TICK, if progress {500}else{1000}, None);
-        } else {
+fn sync_tick(app: &mut App) {
+    let progress = app.ui.view != View::Settings && app.ui.now.active && !app.ui.now.paused;
+    let retry = app.ui.view != View::Settings && app.ui.playlists_retry_at.is_some_and(|t| t > Instant::now());
+    let sleep = app.ui.view != View::Settings && app.ui.sleep_until.is_some();
+    let desired = if panel_visible(app) {
+        if progress || retry { Some(500) } else if sleep { Some(1000) } else { None }
+    } else { None };
+    if desired != app.tick_interval {
+        unsafe {
             let _ = KillTimer(Some(app.panel), T_TICK);
+            app.tick_interval = desired.filter(|&ms| SetTimer(Some(app.panel), T_TICK, ms, None) != 0);
         }
     }
 }
@@ -978,6 +994,18 @@ fn now_changed(app: &mut App) {
     sync_tick(app);
     sync_band(app);
     invalidate(app.panel);
+}
+
+/// A clock correction does not change the song, library, taskbar layout or tray tooltip.
+fn position_changed(app: &mut App, previous: f64) {
+    sync_song_timer(app);
+    sync_lyrics(app);
+    let delta = (app.ui.now.position(Instant::now()) - previous).abs();
+    let corrected = delta >= 500.0 || app.ui.now.paused && delta > 0.0;
+    if corrected {
+        if panel_visible(app) && app.ui.view != View::Settings { invalidate(app.panel); }
+        if app.ui.flags.band_style(app.taskbar_light, app.ui.volume <= 0.001).progress { redraw_band(app); }
+    }
 }
 
 fn close_lyrics(app: &mut App) {
@@ -1836,6 +1864,8 @@ extern "system" fn band_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         };
         match msg {
             #[cfg(debug_assertions)]
+            WM_DRAW_COUNT => LRESULT(band::DRAW_COUNT.load(Ordering::Relaxed) as isize),
+            #[cfg(debug_assertions)]
             WM_COLOUR => {
                 let xy=lparam.0 as u32;
                 let wh=wparam.0 as u32;
@@ -2082,6 +2112,7 @@ fn on_engine(app: &mut App, raw: &str) {
                     app.superseded.clear();
                     end_search(app);
                     app.ui.now = panel::Playing::default();
+                    app.ui.clear_art();
                     app.ui.adding = false;
                     app.playlists_at = None;
                     app.ui.playlists_retry_at = None;
@@ -2431,9 +2462,10 @@ fn on_engine(app: &mut App, raw: &str) {
             if app.ahead.uri.as_ref().is_some_and(|u| !arrived(u)) {
                 return;
             }
-            app.ahead.uri = None;
+            let confirmed = app.ahead.uri.take().is_some();
             let n = &mut app.ui.now;
-            let was_img = n.img.clone();
+            let before = n.clone();
+            let previous = before.position(Instant::now());
             n.active = v.get("active").and_then(Value::bool).unwrap_or(false);
             if n.active {
                 n.paused = v.get("paused").and_then(Value::bool).unwrap_or(true);
@@ -2477,11 +2509,15 @@ fn on_engine(app: &mut App, raw: &str) {
                     n.repeat = r;
                 }
             }
-            if app.ui.now.img != was_img {
+            if app.ui.now.img != before.img {
                 tidy_art(app);
             }
-            remember_last(app);
-            now_changed(app);
+            if confirmed || !app.ui.now.same_content(&before) {
+                remember_last(app);
+                now_changed(app);
+            } else {
+                position_changed(app, previous);
+            }
         }
         "browse" => {
             app.ui.picker.receive(&v);
@@ -2506,9 +2542,10 @@ fn on_engine(app: &mut App, raw: &str) {
         "position" if app.ui.now.active && app.ahead.uri.is_none() => {
             // A Soloist position anchor can arrive without a new full playback snapshot.
             if let Some(pos) = v.get("pos").and_then(Value::u64) {
+                let previous = app.ui.now.position(Instant::now());
                 app.ui.now.pos_ms = (pos as f64).min(app.ui.now.dur_ms.max(0.0));
                 app.ui.now.at = Instant::now();
-                now_changed(app);
+                position_changed(app, previous);
             }
         }
         // A command failed; the page sends the real state next, which replaces any guess.
@@ -2687,6 +2724,86 @@ fn open_in_browser(url: &str) {
         return;
     }
     auth::open_browser(url);
+}
+
+/// A one-shot worker per explicit check/download; no permanent updater or polling timer.
+fn update_worker(app: &mut App, task: impl FnOnce() -> update::Outcome + Send + 'static) -> bool {
+    if app.update_request.is_some() { return false; }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let hwnd = app.main.0 as usize;
+    if std::thread::Builder::new().name("release-update".into()).spawn(move || {
+        let result = task();
+        let _ = tx.send(result);
+        unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_UPDATE, WPARAM(0), LPARAM(0)); }
+    }).is_err() { return false; }
+    app.update_request = Some(rx);
+    true
+}
+
+fn check_update(app: &mut App, manual: bool) {
+    if app.update_request.is_some() { return; }
+    if !manual {
+        if !app.ui.flags.auto_updates || matches!(app.ui.update, update::State::Available(_)) { return; }
+        let now = library_cache::now();
+        let last = u64::from(store::get_u32("LastUpdateCheck", 0));
+        if now >= last && now - last < update::CHECK_EVERY { return; }
+    }
+    if update_worker(app, || update::Outcome::Checked(update::check())) {
+        app.update_manual = manual;
+        store::set_u32("LastUpdateCheck", library_cache::now().min(u64::from(u32::MAX)) as u32);
+        app.ui.update = update::State::Checking;
+    } else {
+        app.ui.update = update::State::Error("Couldn't start update check. Try again.".into());
+    }
+    invalidate(app.panel);
+}
+
+fn update_act(app: &mut App) {
+    if app.update_request.is_some() { return; }
+    if let update::State::Available(release) = &app.ui.update {
+        if !app.ui.update_installed {
+            open_in_browser(update::RELEASES);
+            return;
+        }
+        let release = release.clone();
+        // Clicking Install vX.Y.Z is the explicit approval to download and restart.
+        if update_worker(app, move || update::Outcome::Downloaded(update::download(release))) {
+            app.ui.update = update::State::Downloading;
+        } else {
+            app.ui.update = update::State::Error("Couldn't start download. Try again.".into());
+        }
+    } else {
+        check_update(app, true);
+    }
+}
+
+fn update_ready(app: &mut App) {
+    let Some(rx) = app.update_request.take() else { return };
+    match rx.try_recv() {
+        Ok(update::Outcome::Checked(result)) => {
+            if !app.update_manual && !app.ui.flags.auto_updates {
+                app.ui.update = update::State::Idle;
+            } else {
+                app.ui.update = match result {
+                    Ok(None) => update::State::Current,
+                    Ok(Some(release)) => {
+                        if panel_visible(app) { toast(app, "A new SpotibarX version is available in Settings."); }
+                        else { app.update_notice = true; }
+                        update::State::Available(release)
+                    }
+                    Err(error) => update::State::Error(error),
+                };
+            }
+        }
+        Ok(update::Outcome::Downloaded(result)) => {
+            match result.and_then(|(release, bytes)| install::update_and_restart(&bytes, release.version)) {
+                Ok(()) => unsafe { let _ = PostMessageW(Some(app.main), WM_QUIT_APP, WPARAM(0), LPARAM(0)); },
+                Err(error) => app.ui.update = update::State::Error(error),
+            }
+        }
+        Err(_) => app.ui.update = update::State::Error("Update request failed. Try again.".into()),
+    }
+    invalidate(app.panel);
 }
 
 fn choose_option(app:&mut App,i:usize){
@@ -3069,6 +3186,12 @@ fn act(app: &mut App, a: Act) {
             app.ui.flags.band_progress = !app.ui.flags.band_progress;
             store::set_u32("BandProgress", app.ui.flags.band_progress as u32);
         }
+        Act::AutoUpdates => {
+            app.ui.flags.auto_updates = !app.ui.flags.auto_updates;
+            store::set_u32("AutoUpdates", u32::from(app.ui.flags.auto_updates));
+            if app.ui.flags.auto_updates { check_update(app, false); }
+        }
+        Act::CheckUpdate => update_act(app),
         Act::Startup => {
             store::set_start_with_windows(!store::starts_with_windows());
             app.ui.flags.startup = store::starts_with_windows();
@@ -3108,6 +3231,7 @@ fn act(app: &mut App, a: Act) {
             let _ = std::fs::remove_file(store::data_dir().join(PLAYBACK_LOG));
             app.last = None;
             app.ui.remembered = false;
+            app.ui.clear_art();
             engine::stop();
             start_engine(app);
         }
@@ -3517,6 +3641,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     WM_CONTEXTMENU => quit_menu(),
                     _ => {}
                 }
+                LRESULT(0)
+            }
+            WM_UPDATE => {
+                with(update_ready);
                 LRESULT(0)
             }
             WM_LYRICS => {
@@ -4245,6 +4373,7 @@ fn main() {
         let motion = motion_preference();
         MOTION.store(motion, Ordering::Relaxed);
         let flags = panel::Flags {
+            auto_updates: store::get_u32("AutoUpdates", u32::from(!cfg!(debug_assertions))) != 0,
             motion,
             startup: store::starts_with_windows(),
             keys: store::get_u32("MediaKeys", 1) != 0,
@@ -4320,15 +4449,21 @@ fn main() {
             inst,
             band: None,
             band_timer: false,
+            tick_interval: None,
+            update_request: None,
+            update_manual: false,
+            update_notice: false,
             access_used: false,
             caret: None,
             access: access::Announcements::default(),
         };
         app.ui.shortcuts = shortcuts::Shortcuts::load();
+        app.ui.update_installed = install::is_installed();
         APP.with(|c| *c.borrow_mut() = Some(app));
         with(|a| {
             start_engine(a);
             sync_band(a);
+            check_update(a, false);
         });
         let _hook = keys::install(main, WM_MEDIAKEY);
         if std::env::args().any(|a| a == "--open") {

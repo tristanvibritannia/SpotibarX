@@ -894,6 +894,7 @@ public static class SpotibarXDriver {
             case "detach": SetParent(MustBand(uint.Parse(arg)), IntPtr.Zero); return "{\"ok\":true}";
             case "band": return BandInfo(uint.Parse(arg));
             case "bandtree": return Tree(Root(MustBand(uint.Parse(arg))));
+            case "banddrawcount": return "{\"count\":" + (long)SendMessageW(MustBand(uint.Parse(arg)), WM_APP + 17, IntPtr.Zero, IntPtr.Zero) + "}";
             case "bandhash": {
                 IntPtr b = MustBand(uint.Parse(args[0]));
                 double k = GetDpiForWindow(b) / 96.0;

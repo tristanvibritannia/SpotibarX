@@ -117,6 +117,8 @@ pub enum Act {
     LyricLine(usize),
     /// Settings: start with Windows.
     Startup,
+    AutoUpdates,
+    CheckUpdate,
     /// Settings: media keys.
     MediaKeys,
     /// Settings: opens the user's own keyboard shortcuts.
@@ -156,7 +158,7 @@ impl Act {
 
     fn setting_switch(self) -> bool {
         matches!(self, Act::Glass | Act::BandText | Act::BandScroll | Act::BandProgress | Act::BandOption(_) |
-            Act::SongCovers | Act::MotionEffects | Act::LyricsEnabled | Act::Startup | Act::MediaKeys)
+            Act::SongCovers | Act::MotionEffects | Act::LyricsEnabled | Act::Startup | Act::MediaKeys | Act::AutoUpdates)
     }
 
     /// A list row: the arrow keys move between these.
@@ -196,6 +198,8 @@ impl Act {
             Act::PlaylistsTab => 58,
             Act::BandText => 17,
             Act::Startup => 18,
+            Act::AutoUpdates => 66,
+            Act::CheckUpdate => 67,
             Act::MediaKeys => 19,
             Act::SignOut => 20,
             Act::Quit => 22,
@@ -469,6 +473,7 @@ const SEARCH_THIS: &str = "Search this playlist";
 const SEARCHING: &str = "Searching";
 const NO_SONGS: &str = "No songs found.";
 
+#[derive(Clone)]
 pub struct Playing {
     pub active: bool,
     pub paused: bool,
@@ -538,6 +543,15 @@ impl Playing {
         true
     }
 
+    /// Position and its clock anchor change without changing the rest of the UI.
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.active == other.active && self.paused == other.paused && self.dur_ms == other.dur_ms
+            && self.shuffle == other.shuffle && self.repeat == other.repeat && self.ctx == other.ctx
+            && self.name == other.name && self.artists == other.artists && self.album_name == other.album_name
+            && self.uri == other.uri && self.from == other.from && self.details_pending == other.details_pending
+            && self.img == other.img && self.art_quality == other.art_quality && self.art_fallback == other.art_fallback
+    }
+
     pub fn position(&self, now: Instant) -> f64 {
         let run = if self.paused { 0.0 } else { now.saturating_duration_since(self.at).as_secs_f64() * 1000.0 };
         (self.pos_ms + run).clamp(0.0, self.dur_ms.max(0.0))
@@ -554,6 +568,44 @@ pub struct Img {
     pub urgent: bool,
     pub attempts: u8,
     pub requested: u32,
+    pub(crate) last_used: u64,
+}
+
+/// A small RAM-only LRU of previously decoded covers. GPU bitmaps and incomplete
+/// requests never move here. In addition to the active visible-image cache, at most
+/// 12 URL keys and 1 MiB of pixel allocations are retained.
+const RECENT_ART_BYTES: usize = 1024 * 1024;
+const RECENT_ART_COUNT: usize = 12;
+
+#[derive(Default)]
+struct RecentArt {
+    items: HashMap<String, Img>,
+    bytes: usize,
+}
+
+impl RecentArt {
+    fn take(&mut self, url: &str) -> Option<Img> {
+        let image = self.items.remove(url)?;
+        self.bytes -= image.px.capacity();
+        Some(image)
+    }
+
+    fn keep(&mut self, url: String, mut image: Img) {
+        let bytes = image.px.capacity();
+        if image.px.is_empty() || bytes > RECENT_ART_BYTES { return; }
+        image.bmp = None;
+        image.failed = None;
+        image.requested = image.size;
+        image.urgent = false;
+        image.attempts = 1;
+        let _ = self.take(&url);
+        self.bytes += bytes;
+        self.items.insert(url, image);
+        while self.bytes > RECENT_ART_BYTES || self.items.len() > RECENT_ART_COUNT {
+            let Some(oldest) = self.items.iter().min_by_key(|(_, img)| img.last_used).map(|(url, _)| url.clone()) else { break };
+            let _ = self.take(&oldest);
+        }
+    }
 }
 
 /// The widest cover asked for, in pixels.
@@ -602,6 +654,7 @@ impl BandOption {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Flags {
     pub startup: bool,
+    pub auto_updates: bool,
     pub keys: bool,
     /// 0 follows Windows, 1 light, 2 dark.
     pub theme: u8,
@@ -688,6 +741,8 @@ pub struct Ui {
     pub lyric_manual: Option<Instant>,
     pub lyric_active: Option<usize>,
     pub flags: Flags,
+    pub update: crate::update::State,
+    pub update_installed: bool,
     pub shortcuts: Shortcuts,
     pub scroll: f32,
     /// The list's scroll position, kept while a playlist or Settings is open.
@@ -702,7 +757,7 @@ pub struct Ui {
     /// The keyboard was used last, so the focus ring shows (a click hides it).
     pub keyboard: bool,
     // Bounded visual state: setting switches, a segmented choice, and outgoing pointer fills.
-    switches: [Tween; 15],
+    switches: [Tween; 16],
     fills: Fills<Act>,
     screen: Option<(View, bool, bool)>,
     screen_fade: Tween,
@@ -722,6 +777,8 @@ pub struct Ui {
     /// The browser is asking whether SpotibarX may list Liked Songs.
     pub allowing: bool,
     pub images: HashMap<String, Img>,
+    recent_art: RecentArt,
+    art_clock: u64,
     /// Covers to fetch: (url, pixels).
     pub want: Vec<(String, u32, bool)>,
     /// Device pixels per layout unit.
@@ -787,6 +844,8 @@ impl Ui {
             lyric_manual: None,
             lyric_active: None,
             flags,
+            update: Default::default(),
+            update_installed: false,
             shortcuts: Shortcuts::default(),
             scroll: 0.0,
             main_scroll: 0.0,
@@ -811,6 +870,8 @@ impl Ui {
             toast: None,
             allowing: false,
             images: HashMap::new(),
+            recent_art: RecentArt::default(),
+            art_clock: 0,
             want: Vec::new(),
             scale: 1.0,
             viewport: HEIGHT,
@@ -1012,7 +1073,7 @@ impl Ui {
         first..last.min(self.song_rows())
     }
 
-    /// Keeps only visible artwork, the song playing and the widget's last playlist.
+    /// Keeps visible artwork, the playing song and last playlist active; retain a small recent LRU.
     pub fn tidy_art(&mut self, last: &str, visible: bool) {
         let mut keep = HashSet::new();
         if visible && self.view == View::Main {
@@ -1036,7 +1097,20 @@ impl Ui {
         if self.images.get(&self.now.img).is_some_and(|i| !i.px.is_empty()) {
             self.now.art_fallback.clear();
         }
-        self.images.retain(|url, _| *url == self.now.img || *url == self.now.art_fallback || url == last || keep.contains(url));
+        let recent = &mut self.recent_art;
+        let playing = &self.now.img;
+        let fallback = &self.now.art_fallback;
+        self.images.retain(|url, img| {
+            if url == playing || url == fallback || url == last || keep.contains(url) { return true; }
+            if !img.px.is_empty() { recent.keep(url.clone(), std::mem::take(img)); }
+            false
+        });
+    }
+
+    pub fn clear_art(&mut self) {
+        self.images.clear();
+        self.recent_art = RecentArt::default();
+        self.want.clear();
     }
 
     /// Whether there is anything to search: the library, or songs in the playlist open.
@@ -1323,6 +1397,8 @@ impl Ui {
             Act::SongCovers => (s("Song covers"), Toggle(self.flags.song_covers), None),
             Act::MotionEffects => (s("Motion effects"), Toggle(self.flags.motion), None),
             Act::Startup => (s("Startup"), Toggle(self.flags.startup), None),
+            Act::AutoUpdates => (s("Automatic updates"), Toggle(self.flags.auto_updates), None),
+            Act::CheckUpdate => (self.update.label(self.update_installed), Button, Some(self.update.status().to_owned())),
             Act::MediaKeys => (s("Media keys"), Toggle(self.flags.keys), None),
             Act::Shortcuts => (s(SHORTCUTS), Button, None),
             Act::Shortcut(i) => {
@@ -1562,12 +1638,12 @@ impl Ui {
         self.switches = self.switch_targets().map(Tween::at);
     }
 
-    fn switch_targets(&self) -> [f32; 15] { Self::switch_targets_for(&self.flags) }
+    fn switch_targets(&self) -> [f32; 16] { Self::switch_targets_for(&self.flags) }
 
-    fn switch_targets_for(flags: &Flags) -> [f32; 15] {
+    fn switch_targets_for(flags: &Flags) -> [f32; 16] {
         let [compact, artwork, artist, shuffle, repeat, volume] = flags.band_options;
         [flags.glass, flags.band_text, flags.band_progress, flags.startup, flags.keys, flags.band_scroll,
-            flags.song_covers, flags.motion, flags.lyrics, compact, artwork, artist, shuffle, repeat, volume]
+            flags.song_covers, flags.motion, flags.lyrics, compact, artwork, artist, shuffle, repeat, volume, flags.auto_updates]
             .map(|on| f32::from(u8::from(on)))
     }
 
@@ -1583,6 +1659,7 @@ impl Ui {
             Act::MotionEffects => 7,
             Act::LyricsEnabled => 8,
             Act::BandOption(option) => 9 + option as usize,
+            Act::AutoUpdates => 15,
             _ => return 0.0,
         };
         self.switches[i].value()
@@ -1764,8 +1841,13 @@ impl Ui {
     pub fn request_cover_priority(&mut self, url: &str, px: u32, urgent: bool) {
         if !crate::covers::valid_url(url) { return; }
         let px=px.clamp(16, if urgent { COVER_MAX } else { 256 });
+        self.art_clock = self.art_clock.saturating_add(1);
+        if !self.images.contains_key(url) {
+            if let Some(image) = self.recent_art.take(url) { self.images.insert(url.to_owned(), image); }
+        }
         let mut target = px;
         if let Some(i) = self.images.get_mut(url) {
+            i.last_used = self.art_clock;
             let upgrade = urgent && px > i.requested && px > i.size;
             let retry = i.attempts < 2 && i.failed.is_some_and(|t| t.elapsed() >= COVER_RETRY)
                 && i.size < i.requested && (i.px.is_empty() || px >= i.requested);
@@ -1777,7 +1859,7 @@ impl Ui {
             i.attempts = if upgrade { 1 } else { i.attempts.saturating_add(1) };
             i.failed = None;
         } else {
-            self.images.insert(url.to_string(), Img { urgent, attempts: 1, requested: target, ..Default::default() });
+            self.images.insert(url.to_string(), Img { urgent, attempts: 1, requested: target, last_used: self.art_clock, ..Default::default() });
         }
         self.want.push((url.to_string(), target, urgent));
     }
@@ -2931,7 +3013,7 @@ impl Ui {
         let card=rect(SETTINGS_LEFT,17.0,WIDTH-SETTINGS_LEFT-17.0,bottom-34.0);
         let card_color=if t.bg.0==0 {Rgb(0x101010)}else{t.dock.mix(t.text,0.035)};
         p.fill(card,16.0,card_color,if self.sheet.is_some(){0.35}else{1.0});
-        let general=[("Run at startup",Act::Startup),("Media keys",Act::MediaKeys),("Lyrics",Act::LyricsEnabled),("Shortcuts",Act::Shortcuts)];
+        let general=[("Run at startup",Act::Startup),("Media keys",Act::MediaKeys),("Lyrics",Act::LyricsEnabled),("Shortcuts",Act::Shortcuts),("Automatic updates",Act::AutoUpdates),("",Act::CheckUpdate)];
         let appearance=[("Theme",Act::ThemeMenu),("Glass",Act::Glass),("Song title",Act::BandText),("Scroll title",Act::BandScroll),("Progress line",Act::BandProgress),("Song covers",Act::SongCovers),("Motion effects",Act::MotionEffects)];
         let account=[("Spotify setup",Act::SpotifySetup),("Sign out",Act::SignOut)];
         let taskbar=[("Compact mode",Act::BandOption(BandOption::Compact)),("Artwork",Act::BandOption(BandOption::Artwork)),
@@ -2945,12 +3027,15 @@ impl Ui {
         for (i,&(label,act)) in rows.iter().enumerate(){
             if act==Act::SignOut && !self.account(){continue}
             let r=rect(card.left+8.0,card.top+5.0+i as f32*row_h,card.right-card.left-16.0,row_h);
-            let disabled=act==Act::Glass && self.flags.theme==3;
+            let disabled=act==Act::Glass && self.flags.theme==3 || act==Act::CheckUpdate && self.update.busy();
             if !disabled{self.wash(p,t,r,act);}
-            self.add(r,act);
+            if act != Act::CheckUpdate || !disabled { self.add(r,act); }
             let left=r.left+10.0;
             let end=r.right-10.0;
-            p.text(label,Font::MenuBody,rect(left,r.top,end-left-116.0,row_h),if disabled{t.faint}else{t.text},Align::Left,true);
+            let update_label = (act == Act::CheckUpdate).then(||self.update.label(self.update_installed));
+            let label = update_label.as_deref().unwrap_or(label);
+            let trailing = if act == Act::CheckUpdate { 24.0 } else { 116.0 };
+            p.text(label,Font::MenuBody,rect(left,r.top,end-left-trailing,row_h),if disabled{t.faint}else{t.text},Align::Left,true);
             if act.setting_switch(){
                 switch(p,t,end,r.top+row_h/2.0,if disabled{0.0}else{self.switch_value(act)});
             }else{
@@ -2960,6 +3045,10 @@ impl Ui {
                 }
                 p.text("›",Font::MenuBody,rect(end-12.0,r.top,12.0,46.0),t.muted,Align::Right,true);
             }
+        }
+        if self.section == Section::General {
+            p.text(self.update.status(),Font::MenuSmall,
+                rect(card.left+18.0,card.bottom-46.0,card.right-card.left-36.0,38.0),t.muted,Align::Left,false);
         }
         if self.section == Section::Taskbar && self.flags.band_option(BandOption::Compact) {
             p.text("Custom layout restored when compact mode is off.",Font::MenuSmall,
@@ -3157,6 +3246,42 @@ mod sleep_tests {
         assert!(!ui.needs_liked_page());
         ui.view=View::Main;
         assert!(!ui.needs_liked_page());
+    }
+
+    #[test]
+    fn playback_clock_updates_are_not_content_changes() {
+        let a = Playing::default();
+        let mut b = a.clone();
+        b.pos_ms = 5000.0;
+        b.at += std::time::Duration::from_secs(1);
+        assert!(a.same_content(&b));
+        b.paused = false;
+        assert!(!a.same_content(&b));
+    }
+
+    #[test]
+    fn recent_art_reuses_and_enforces_pixel_and_entry_limits() {
+        let mut ui = Ui::new(0.5, Flags::default(), false);
+        let url = "https://i.scdn.co/image/recent";
+        ui.request_cover_priority(url, 196, true);
+        let img = ui.images.get_mut(url).unwrap();
+        img.size = 196;
+        img.px = vec![0;196 * 196 * 4];
+        ui.want.clear();
+        ui.tidy_art("", false);
+        assert!(!ui.images.contains_key(url));
+        ui.request_cover_priority(url, 196, true);
+        assert!(ui.want.is_empty());
+        assert_eq!(ui.images[url].size, 196);
+        for i in 0..30 {
+            ui.recent_art.keep(format!("https://i.scdn.co/image/{i}"), Img { size:128, px:vec![0;128*128*4], last_used:i, ..Default::default() });
+            assert!(ui.recent_art.bytes <= RECENT_ART_BYTES);
+            assert!(ui.recent_art.items.len() <= RECENT_ART_COUNT);
+        }
+        assert!(!ui.recent_art.items.contains_key("https://i.scdn.co/image/0"));
+        assert!(ui.recent_art.items.contains_key("https://i.scdn.co/image/29"));
+        ui.clear_art();
+        assert!(ui.images.is_empty() && ui.recent_art.items.is_empty());
     }
 
     #[test]

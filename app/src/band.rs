@@ -278,6 +278,9 @@ impl TrayMetrics {
     }
 }
 
+#[cfg(debug_assertions)]
+pub static DRAW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub struct Band {
     pub hwnd: HWND,
     /// The taskbar it is in.
@@ -1094,6 +1097,8 @@ impl Band {
                 return;
             }
             surf.show(self.hwnd, None, 255);
+            #[cfg(debug_assertions)]
+            DRAW_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.hover_frame(moving);
         self.schedule_scroll(scroll.map(|(_, delay)| delay));

@@ -1,6 +1,6 @@
 [package]
 name = "spotibarx"
-version = "3.4.1"
+version = "3.5.0"
 edition = "2021"
 description = "Tray app that plays your Spotify playlists through Spotify Soloist"
 license = "MIT"

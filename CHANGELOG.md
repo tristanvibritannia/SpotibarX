@@ -2,6 +2,14 @@ Release History
 
 Detailed information about the features and functionality included in previous releases (newest first)
 
+[3.5.0] - 2027-01-02
+
+Playback clock corrections no longer trigger whole-widget layout and library work; the existing progress and lyric deadlines continue to follow the real playback position. The flyout progress timer does not run on Settings, and timers are only rearmed when their interval changes.
+
+Recently displayed decoded artwork can be reused from a RAM-only least-recently-used cache capped at 12 entries and one MiB of pixels, with no retained GPU bitmaps. It is cleared on sign-out.
+
+Optional update checks use the project's public GitHub Releases API on startup/open at most once per day. A manual check is always available. Downloads require the user's explicit approval, a verified GitHub release commit, and a matching SHA-256 asset digest; the installed executable's version is checked before replacement. No updater service, new dependencies or telemetry.
+
 [3.4.1] - 2027-01-02
 
 Current-track artwork retains the best available source through Soloist playback updates. Already decoded artwork stays visible while a sharper cover loads, and a failed upgrade receives one bounded retry. Taskbar bitmap caching respects decoded size changes, including DPI changes.

@@ -132,6 +132,9 @@ export async function startFakeSpotify({ certDir, clientId }) {
     requests: [],
     devices: new Map(),
     soloistCovers: {},
+    githubRelease: null,
+    githubCommit: null,
+    githubAsset: null,
     soloistLoggedIn: true, // null: a control socket that never returns auth_state
     play: null,
   };
@@ -292,6 +295,14 @@ export async function startFakeSpotify({ certDir, clientId }) {
         return '[' + String(Math.floor(seconds / 60)).padStart(2,'0') + ':' + String(seconds % 60).padStart(2,'0') + '.00]Extra synthetic line ' + i;
       });
       return send(res, 200, { syncedLyrics: ['[00:00.00]First synthetic line','[00:15.00]Second synthetic line','[00:30.00]Third synthetic line',...more].join('\n'), plainLyrics: 'Synthetic sample' });
+    }
+    if (host === 'api.github.com') {
+      const root = '/repos/tristanvibritannia/SpotibarX/';
+      if (req.method !== 'GET' || req.headers.authorization || req.headers.cookie) return apiError(res,400,'Unexpected updater request');
+      if (url.pathname === root + 'releases/latest') return s.githubRelease ? send(res,200,s.githubRelease) : apiError(res,404,'No release');
+      if (url.pathname === root + 'commits/' + s.githubRelease?.tag_name) return s.githubCommit ? send(res,200,s.githubCommit) : apiError(res,404,'No commit');
+      if (url.pathname === root + 'releases/assets/42') return s.githubAsset ? send(res,200,s.githubAsset,{'Content-Type':'application/octet-stream'}) : apiError(res,404,'No asset');
+      return apiError(res,404,'Unknown GitHub endpoint');
     }
     if (host === 'accounts.spotify.com') return accounts(req, res, url, q, body);
     if (host === 'api.spotify.com') return api(req, res, url, q, body);

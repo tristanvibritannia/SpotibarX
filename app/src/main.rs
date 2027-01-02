@@ -4132,7 +4132,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             }
             WM_TIMER => {
                 match wparam.0 {
-                    T_TICK => { invalidate(hwnd); with(|app| sync_tick(app)); },
+                    T_TICK => { invalidate(hwnd); with(sync_tick); },
                     T_CACHE_REFRESH => {
                         let _ = KillTimer(Some(hwnd),T_CACHE_REFRESH);
                         with(|app| {
